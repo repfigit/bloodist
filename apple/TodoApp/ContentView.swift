@@ -130,7 +130,7 @@ struct ContentView: View {
                     }
                 }
             }
-            .navigationTitle("Todo")
+            .navigationTitle("Bloodist")
             .toolbar {
                 ToolbarItem(placement: .automatic) {
                     Circle()

@@ -1,10 +1,10 @@
-# Todo — Data-Sovereign, Self-Hosted Todoist Replacement
+# Bloodist — Data-Sovereign, Self-Hosted Todoist Replacement
 
-A fast, private, **data-sovereign** task manager you own end-to-end. All your projects, tasks, subtasks, labels, and comments live in a single standard **SQLite** database (`todo.db`) on hardware you control — with zero cloud accounts, zero subscriptions, zero telemetry, and native offline-first clients for **Web, Android, Windows, Linux, macOS, iPhone/iPad (iOS/iPadOS), CLI, and AI agents (MCP)**.
+**Bloodist** is a fast, private, **data-sovereign** task manager you own end-to-end. All your projects, tasks, subtasks, labels, and comments live in a single standard **SQLite** database (`todo.db`) on hardware you control — with zero cloud accounts, zero subscriptions, zero telemetry, and native offline-first clients for **Web, Android, Windows, Linux, macOS, iPhone/iPad (iOS/iPadOS), CLI, and AI agents (MCP)**.
 
 The backend is a single ~6 MB native binary written in [Blood](https://github.com/anomalyco/blood) (`pkg/http` + Server-Sent Events + pure-Blood `bsqlite`), idling at ~1.5 MB RAM.
 
-> **Prebuilt binaries** for Windows (`Todo.exe`), macOS (`Todo.app`), Android (`APK`), Linux GTK4, and the `todo` CLI are published on [GitHub Releases](https://github.com/repfigit/todo-app/releases) with SHA-256 checksums.
+> **Prebuilt binaries** for Windows (`Bloodist-windows-x86_64.exe`), macOS (`Bloodist-macos-universal.zip`), Android (`APK`), Linux GTK4, and the CLI are published on [GitHub Releases](https://github.com/repfigit/bloodist/releases) with SHA-256 checksums.
 
 ## Platform Support
 
@@ -71,8 +71,8 @@ The backend is a single ~6 MB native binary written in [Blood](https://github.co
 
 ### 2. Clone, Test, and Build the Server
 ```sh
-git clone https://github.com/repfigit/todo-app.git
-cd todo-app/server
+git clone https://github.com/repfigit/bloodist.git
+cd bloodist/server
 
 blood pkg fetch
 blood check && blood lint && blood test

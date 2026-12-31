@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Thin CLI for self-hosted Blood Todo server (human & AI agent friendly).
+"""Bloodist CLI — Thin CLI for self-hosted Bloodist server (human & AI agent friendly).
 
 Usage:
   todo today [--json]

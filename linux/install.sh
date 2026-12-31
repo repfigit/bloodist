@@ -41,8 +41,8 @@ rm -f "$APP_DIR/todo-app.desktop"
 cat > "$DESKTOP_PATH" <<EOF
 [Desktop Entry]
 Type=Application
-Name=Todo
-Comment=Self-hosted Todoist replacement (GTK4 + Libadwaita)
+Name=Bloodist
+Comment=Bloodist — Data-sovereign self-hosted Todoist replacement (GTK4 + Libadwaita)
 Exec=$BIN_DIR/todo-app
 Icon=$ICON_PATH
 Terminal=false

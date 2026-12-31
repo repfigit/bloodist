@@ -68,7 +68,7 @@ struct TodoAppleApp: App {
             .padding(12)
             .frame(width: 320)
         } label: {
-            Label("Todo (\(store.todayCount))", systemImage: "checkmark.circle.fill")
+            Label("Bloodist (\(store.todayCount))", systemImage: "checkmark.circle.fill")
         }
         .menuBarExtraStyle(.window)
         #endif

@@ -209,7 +209,7 @@ fun TodoAppScreen(vm: TodoViewModel, quickAddSignal: Int = 0) {
                                 Icon(Icons.Default.Check, null, tint = Color.White, modifier = Modifier.size(18.dp))
                             }
                             Spacer(Modifier.width(10.dp))
-                            Text("Todo", fontWeight = FontWeight.Bold, fontSize = 20.sp)
+                            Text("Bloodist", fontWeight = FontWeight.Bold, fontSize = 20.sp)
                         }
                         Box(
                             modifier = Modifier

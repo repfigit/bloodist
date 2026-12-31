@@ -13,7 +13,7 @@ pub fn index_html() -> str {
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Todo — Self-Hosted Todoist Replacement</title>
+  <title>Bloodist — Data-Sovereign Self-Hosted Tasks</title>
   <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
   <link rel="shortcut icon" href="/favicon.ico" />
   <style>
@@ -217,7 +217,7 @@ pub fn index_html() -> str {
   <div class="shell">
     <aside id="sidebar">
       <div class="brand">
-        <div class="brand-left"><div class="logo">✓</div><span>Todo</span></div>
+        <div class="brand-left"><div class="logo">✓</div><span>Bloodist</span></div>
         <span class="sse-dot" id="sse-dot" title="Live SSE sync"></span>
       </div>
       <button class="add-task-side" id="focus-add">+ Add task</button>

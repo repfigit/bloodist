@@ -22,7 +22,7 @@ from gi.repository import Adw, Gdk, Gio, GLib, Gtk  # noqa: E402
 
 
 APP_ID = "com.todoapp.linux"
-APP_VERSION = "0.2.7"
+APP_VERSION = "0.3.0"
 CONFIG_DIR = os.path.expanduser("~/.config/todo-app")
 DATA_DIR = os.path.expanduser("~/.local/share/todo-app")
 CONFIG_PATH = os.path.join(CONFIG_DIR, "config.json")
@@ -247,7 +247,7 @@ def self_update_from_server(cfg: dict) -> tuple[bool, str]:
 
 class TodoWindow(Adw.ApplicationWindow):
     def __init__(self, app: Adw.Application):
-        super().__init__(application=app, title="Todo")
+        super().__init__(application=app, title="Bloodist")
         self.set_default_size(1040, 720)
 
         self.cfg = load_config()
@@ -319,7 +319,7 @@ class TodoWindow(Adw.ApplicationWindow):
         side_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
         side_header = Adw.HeaderBar()
         title_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        lbl = Gtk.Label(label="Todo")
+        lbl = Gtk.Label(label="Bloodist")
         lbl.add_css_class("heading")
         self.sse_indicator = Gtk.Label(label="●")
         self.sse_indicator.add_css_class("sse-dot-off")

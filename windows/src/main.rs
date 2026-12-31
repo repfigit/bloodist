@@ -990,7 +990,7 @@ impl eframe::App for TodoWindowsApp {
             .show(ctx, |ui| {
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Todo").size(19.0).strong());
+                    ui.label(RichText::new("Bloodist").size(19.0).strong());
                     ui.label(
                         RichText::new("●")
                             .color(if sse_live { OK_GREEN } else { Color32::GRAY }),
@@ -1929,11 +1929,11 @@ fn main() -> eframe::Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1060.0, 720.0])
             .with_min_inner_size([720.0, 500.0])
-            .with_title("Todo"),
+            .with_title("Bloodist"),
         ..Default::default()
     };
     eframe::run_native(
-        "Todo",
+        "Bloodist",
         options,
         Box::new(|cc| Ok(Box::new(TodoWindowsApp::new(cc)))),
     )

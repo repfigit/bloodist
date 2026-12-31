@@ -24,17 +24,17 @@ if (-not (Test-Path $ConfigPath)) {
 
 # Create Start Menu shortcut
 $StartMenu = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs"
-$ShortcutPath = Join-Path $StartMenu "Todo.lnk"
+$ShortcutPath = Join-Path $StartMenu "Bloodist.lnk"
 $WshShell = New-Object -ComObject WScript.Shell
 $Shortcut = $WshShell.CreateShortcut($ShortcutPath)
 $Shortcut.TargetPath = $ExePath
 $Shortcut.WorkingDirectory = $InstallDir
-$Shortcut.Description = "Data-sovereign self-hosted Todo app"
+$Shortcut.Description = "Bloodist — Data-sovereign self-hosted Todoist replacement"
 $Shortcut.Save()
 
 Write-Host ""
-Write-Host "Installed Todo for Windows:"
+Write-Host "Installed Bloodist for Windows:"
 Write-Host "  Executable: $ExePath"
 Write-Host "  Shortcut:   $ShortcutPath"
-Write-Host "  Launch:     Start Menu -> Todo (or run '$ExePath')"
+Write-Host "  Launch:     Start Menu -> Bloodist (or run '$ExePath')"
 Write-Host "  Update:     Use the in-app Update banner or re-run this command."
