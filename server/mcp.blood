@@ -1,0 +1,420 @@
+namespace todo
+
+@derive(Copy, Eq, Show)
+pub enum AuthScope {
+    Full
+    Agent
+    ReadOnly
+}
+
+@derive(std.Json)
+priv struct McpTaskListArgs {
+    priv view: str = "today"
+    priv project_id: Option<i64> = .None
+    priv label: str = ""
+    priv q: str = ""
+}
+
+@derive(Copy, std.Json)
+priv struct McpIdArgs {
+    priv id: i64
+}
+
+@derive(std.Json)
+priv struct McpAddArgs {
+    priv content: str
+    priv description: str = ""
+    priv project_id: Option<i64> = .None
+    priv parent_id: i64 = 0
+    priv priority: Option<i64> = .None
+    priv due_date: Option<str> = .None
+    priv due_string: Option<str> = .None
+    priv is_recurring: Option<bool> = .None
+    priv deadline: str = ""
+    priv labels: Vec<str> = []
+    priv quick_add: bool = true
+}
+
+@derive(std.Json)
+priv struct McpUpdateArgs {
+    priv id: i64
+    priv content: Option<str> = .None
+    priv description: Option<str> = .None
+    priv project_id: Option<i64> = .None
+    priv priority: Option<i64> = .None
+    priv due_date: Option<str> = .None
+    priv due_string: Option<str> = .None
+    priv is_recurring: Option<bool> = .None
+    priv deadline: Option<str> = .None
+    priv labels: Option<Vec<str>> = .None
+}
+
+@derive(std.Json)
+priv struct McpCommentArgs {
+    priv id: i64
+    priv content: str
+}
+
+@derive(std.Json)
+priv struct McpProjectArgs {
+    priv create_name: str = ""
+    priv color: str = "blue"
+}
+
+@derive(std.Json)
+priv struct McpLabelArgs {
+    priv create_name: str = ""
+    priv color: str = "charcoal"
+}
+
+@derive(std.Json)
+priv struct McpTaskDetailResult {
+    priv task: TaskView
+    priv comments: Vec<Comment>
+}
+
+@derive(std.Json)
+priv struct McpListResult {
+    priv today: str
+    priv view: str
+    priv count: i64
+    priv tasks: Vec<TaskView>
+}
+
+@derive(std.Json)
+priv struct McpTextContent {
+    @std.Json(rename: "type")
+    priv kind: str
+    priv text: str
+}
+
+@derive(std.Json)
+priv struct McpToolResult {
+    priv content: Vec<McpTextContent>
+    @std.Json(rename: "isError")
+    priv is_error: bool
+}
+
+priv fn mcp_json_response(move body: str) -> http.Response {
+    http.Response.text(200u16, move body)
+        .with_content_type("application/json; charset=utf-8")
+        .with_header("Cache-Control", "no-store")
+}
+
+priv fn rpc_ok(id_raw: str, result_json: str) -> http.Response {
+    mcp_json_response("{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"result\":$result_json}")
+}
+
+priv fn rpc_error(id_raw: str, code: i64, message: str) -> http.Response {
+    let msg_json = std.json.encode<str>(message)
+    mcp_json_response("{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"error\":{\"code\":$code,\"message\":$msg_json}}")
+}
+
+priv fn tool_ok(id_raw: str, payload_json: str) -> http.Response {
+    let res = McpToolResult {
+        content: [McpTextContent { kind: "text", text: payload_json.clone() }],
+        is_error: false,
+    }
+    rpc_ok(id_raw, std.json.encode<McpToolResult>(res))
+}
+
+priv fn tool_err(id_raw: str, message: str) -> http.Response {
+    let res = McpToolResult {
+        content: [McpTextContent { kind: "text", text: message.clone() }],
+        is_error: true,
+    }
+    rpc_ok(id_raw, std.json.encode<McpToolResult>(res))
+}
+
+priv fn mcp_tools_catalog_json() -> str {
+    r##"{"tools":[
+  {"name":"todo_list","description":"List tasks filtered by Todoist view (today, inbox, upcoming, completed, all, open), project_id, label, or search query q.","inputSchema":{"type":"object","properties":{"view":{"type":"string","enum":["today","inbox","upcoming","open","completed","all"],"default":"today"},"project_id":{"type":"integer"},"label":{"type":"string"},"q":{"type":"string"}}}},
+  {"name":"todo_get","description":"Get full details and comments for a single task by ID.","inputSchema":{"type":"object","properties":{"id":{"type":"integer"}},"required":["id"]}},
+  {"name":"todo_add","description":"Create a task. Supports Todoist quick-add NLP in content by default (e.g. 'Pay rent tomorrow p1 #Finance @bills every month').","inputSchema":{"type":"object","properties":{"content":{"type":"string"},"description":{"type":"string"},"project_id":{"type":"integer"},"parent_id":{"type":"integer"},"priority":{"type":"integer","minimum":1,"maximum":4,"description":"4=P1 urgent, 3=P2 high, 2=P3 medium, 1=P4 normal"},"due_date":{"type":"string","description":"YYYY-MM-DD"},"due_string":{"type":"string","description":"Recurrence rule e.g. 'every week' or 'every 1st Mar'"},"is_recurring":{"type":"boolean"},"deadline":{"type":"string","description":"YYYY-MM-DD"},"labels":{"type":"array","items":{"type":"string"}},"quick_add":{"type":"boolean","default":true}},"required":["content"]}},
+  {"name":"todo_update","description":"Update fields on an existing task (content, description, project_id, priority 1-4, due_date YYYY-MM-DD, recurrence, deadline, labels).","inputSchema":{"type":"object","properties":{"id":{"type":"integer"},"content":{"type":"string"},"description":{"type":"string"},"project_id":{"type":"integer"},"priority":{"type":"integer","minimum":1,"maximum":4},"due_date":{"type":"string"},"due_string":{"type":"string"},"is_recurring":{"type":"boolean"},"deadline":{"type":"string"},"labels":{"type":"array","items":{"type":"string"}}},"required":["id"]}},
+  {"name":"todo_complete","description":"Complete a task by ID. If the task is recurring, advances due_date to the next occurrence instead of closing it.","inputSchema":{"type":"object","properties":{"id":{"type":"integer"}},"required":["id"]}},
+  {"name":"todo_reopen","description":"Reopen a completed task by ID.","inputSchema":{"type":"object","properties":{"id":{"type":"integer"}},"required":["id"]}},
+  {"name":"todo_delete","description":"Permanently delete a task by ID (requires full-access token; blocked for read-only or restricted agent tokens).","inputSchema":{"type":"object","properties":{"id":{"type":"integer"}},"required":["id"]}},
+  {"name":"todo_comment","description":"Add a comment/note to a task by ID.","inputSchema":{"type":"object","properties":{"id":{"type":"integer"},"content":{"type":"string"}},"required":["id","content"]}},
+  {"name":"todo_projects","description":"List all projects with open task counts, or create a new project when create_name is provided.","inputSchema":{"type":"object","properties":{"create_name":{"type":"string"},"color":{"type":"string","default":"blue"}}}},
+  {"name":"todo_labels","description":"List all labels, or create a new label when create_name is provided.","inputSchema":{"type":"object","properties":{"create_name":{"type":"string"},"color":{"type":"string","default":"charcoal"}}}}
+]}"##
+}
+
+priv fn mcp_require_write(scope: AuthScope) -> Option<str> {
+    match scope {
+        .ReadOnly => .Some("forbidden: read-only token cannot modify tasks")
+        .Agent | .Full => .None
+    }
+}
+
+priv fn mcp_require_delete(scope: AuthScope) -> Option<str> {
+    match scope {
+        .Full => .None
+        .Agent => .Some("forbidden: agent token does not have delete permission")
+        .ReadOnly => .Some("forbidden: read-only token cannot delete tasks")
+    }
+}
+
+priv fn dispatch_mcp_tool(
+    id_raw: str,
+    name: str,
+    args_bytes: [u8],
+    scope: AuthScope,
+) -> http.Response needs { TodoStore, http.SseHub, std.sys.Clock } {
+    match name {
+        "todo_list" => {
+            let args = std.json.decode_bytes<McpTaskListArgs>(args_bytes) catch {
+                e => return tool_err(id_raw, "invalid arguments: $e")
+            }
+            try {
+                let tasks = TodoStore.list_tasks(args.view, args.project_id, args.label, args.q)?
+                let count = tasks.len().to_i64()
+                let out = McpListResult {
+                    today: today_iso(),
+                    view: args.view,
+                    count,
+                    tasks: move tasks,
+                }
+                tool_ok(id_raw, std.json.encode<McpListResult>(out))
+            } catch {
+                e => tool_err(id_raw, "$e")
+            }
+        }
+        "todo_get" => {
+            let args = std.json.decode_bytes<McpIdArgs>(args_bytes) catch {
+                e => return tool_err(id_raw, "invalid arguments: $e")
+            }
+            try {
+                let task = TodoStore.get_task(args.id)?
+                let comments = TodoStore.list_comments(args.id)?
+                let out = McpTaskDetailResult { task: move task, comments: move comments }
+                tool_ok(id_raw, std.json.encode<McpTaskDetailResult>(out))
+            } catch {
+                e => tool_err(id_raw, "$e")
+            }
+        }
+        "todo_add" => {
+            if mcp_require_write(scope) is .Some(msg) {
+                return tool_err(id_raw, msg)
+            }
+            let args = std.json.decode_bytes<McpAddArgs>(args_bytes) catch {
+                e => return tool_err(id_raw, "invalid arguments: $e")
+            }
+            let input = CreateTaskInput {
+                content: args.content,
+                description: args.description,
+                project_id: args.project_id,
+                parent_id: args.parent_id,
+                priority: args.priority,
+                due_date: args.due_date,
+                due_string: args.due_string,
+                is_recurring: args.is_recurring,
+                deadline: args.deadline,
+                labels: args.labels,
+                quick_add: args.quick_add,
+            }
+            try {
+                let t = TodoStore.create_task(input)?
+                broadcast_sync("task_created", t.id)
+                tool_ok(id_raw, std.json.encode<TaskView>(t))
+            } catch {
+                e => tool_err(id_raw, "$e")
+            }
+        }
+        "todo_update" => {
+            if mcp_require_write(scope) is .Some(msg) {
+                return tool_err(id_raw, msg)
+            }
+            let args = std.json.decode_bytes<McpUpdateArgs>(args_bytes) catch {
+                e => return tool_err(id_raw, "invalid arguments: $e")
+            }
+            let input = UpdateTaskInput {
+                content: args.content,
+                description: args.description,
+                project_id: args.project_id,
+                priority: args.priority,
+                due_date: args.due_date,
+                due_string: args.due_string,
+                is_recurring: args.is_recurring,
+                deadline: args.deadline,
+                labels: args.labels,
+            }
+            try {
+                let t = TodoStore.update_task(args.id, input)?
+                broadcast_sync("task_updated", t.id)
+                tool_ok(id_raw, std.json.encode<TaskView>(t))
+            } catch {
+                e => tool_err(id_raw, "$e")
+            }
+        }
+        "todo_complete" => {
+            if mcp_require_write(scope) is .Some(msg) {
+                return tool_err(id_raw, msg)
+            }
+            let args = std.json.decode_bytes<McpIdArgs>(args_bytes) catch {
+                e => return tool_err(id_raw, "invalid arguments: $e")
+            }
+            try {
+                let t = TodoStore.complete_task(args.id)?
+                broadcast_sync("task_completed", t.id)
+                tool_ok(id_raw, std.json.encode<TaskView>(t))
+            } catch {
+                e => tool_err(id_raw, "$e")
+            }
+        }
+        "todo_reopen" => {
+            if mcp_require_write(scope) is .Some(msg) {
+                return tool_err(id_raw, msg)
+            }
+            let args = std.json.decode_bytes<McpIdArgs>(args_bytes) catch {
+                e => return tool_err(id_raw, "invalid arguments: $e")
+            }
+            try {
+                let t = TodoStore.reopen_task(args.id)?
+                broadcast_sync("task_reopened", t.id)
+                tool_ok(id_raw, std.json.encode<TaskView>(t))
+            } catch {
+                e => tool_err(id_raw, "$e")
+            }
+        }
+        "todo_delete" => {
+            if mcp_require_delete(scope) is .Some(msg) {
+                return tool_err(id_raw, msg)
+            }
+            let args = std.json.decode_bytes<McpIdArgs>(args_bytes) catch {
+                e => return tool_err(id_raw, "invalid arguments: $e")
+            }
+            try {
+                TodoStore.delete_task(args.id)?
+                broadcast_sync("task_deleted", args.id)
+                tool_ok(id_raw, "{\"deleted\":true,\"id\":${args.id}}")
+            } catch {
+                e => tool_err(id_raw, "$e")
+            }
+        }
+        "todo_comment" => {
+            if mcp_require_write(scope) is .Some(msg) {
+                return tool_err(id_raw, msg)
+            }
+            let args = std.json.decode_bytes<McpCommentArgs>(args_bytes) catch {
+                e => return tool_err(id_raw, "invalid arguments: $e")
+            }
+            try {
+                let c = TodoStore.create_comment(args.id, args.content)?
+                broadcast_sync("comment_created", args.id)
+                tool_ok(id_raw, std.json.encode<Comment>(c))
+            } catch {
+                e => tool_err(id_raw, "$e")
+            }
+        }
+        "todo_projects" => {
+            let args = std.json.decode_bytes<McpProjectArgs>(args_bytes) catch {
+                e => return tool_err(id_raw, "invalid arguments: $e")
+            }
+            if !args.create_name.trim().is_empty() {
+                if mcp_require_write(scope) is .Some(msg) {
+                    return tool_err(id_raw, msg)
+                }
+                try {
+                    let p = TodoStore.create_project(CreateProjectInput { name: args.create_name, color: args.color })?
+                    broadcast_sync("project_created", p.id)
+                    return tool_ok(id_raw, std.json.encode<ProjectView>(p))
+                } catch {
+                    e => return tool_err(id_raw, "$e")
+                }
+            }
+            try {
+                let projs = TodoStore.list_projects()?
+                tool_ok(id_raw, std.json.encode<Vec<ProjectView>>(projs))
+            } catch {
+                e => tool_err(id_raw, "$e")
+            }
+        }
+        "todo_labels" => {
+            let args = std.json.decode_bytes<McpLabelArgs>(args_bytes) catch {
+                e => return tool_err(id_raw, "invalid arguments: $e")
+            }
+            if !args.create_name.trim().is_empty() {
+                if mcp_require_write(scope) is .Some(msg) {
+                    return tool_err(id_raw, msg)
+                }
+                try {
+                    let l = TodoStore.create_label(CreateLabelInput { name: args.create_name, color: args.color })?
+                    broadcast_sync("label_created", l.id)
+                    return tool_ok(id_raw, std.json.encode<Label>(l))
+                } catch {
+                    e => return tool_err(id_raw, "$e")
+                }
+            }
+            try {
+                let lbls = TodoStore.list_labels()?
+                tool_ok(id_raw, std.json.encode<Vec<Label>>(lbls))
+            } catch {
+                e => tool_err(id_raw, "$e")
+            }
+        }
+        _ => rpc_error(id_raw, -32601, "unknown tool: $name")
+    }
+}
+
+pub fn handle_mcp_request(req: http.Request, scope: AuthScope) -> http.Response needs { TodoStore, http.SseHub, std.sys.Clock } {
+    let cur = std.json.Cursor.new(req.body_bytes())
+    let method = cur.str_or("method", "") catch {
+        std.json.Bad { .. } => return rpc_error("null", -32700, "invalid JSON-RPC payload")
+    }
+    let id_opt = cur.opt_field("id") catch {
+        std.json.Bad { .. } => .None
+    }
+    let has_id = id_opt is .Some(_)
+    let id_raw = match id_opt {
+        .Some(ic) => try {
+            std.text.from_utf8_slice(ic.raw()?)?
+        } catch {
+            std.json.Bad { .. } | std.Malformed { .. } => "null"
+        }
+        .None => "null"
+    }
+
+    // Notifications (no id) return 202 Accepted per MCP Streamable HTTP
+    if !has_id || method == "notifications/initialized" || method == "notifications/cancelled" {
+        return http.Response.empty(202u16)
+    }
+
+    match method {
+        "initialize" => rpc_ok(
+            id_raw,
+            "{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"todo-app\",\"version\":\"0.2.5\"}}",
+        )
+        "ping" => rpc_ok(id_raw, "{}")
+        "tools/list" => rpc_ok(id_raw, mcp_tools_catalog_json())
+        "tools/call" => {
+            let params_cur = match (cur.opt_field("params") catch {
+                std.json.Bad { .. } => .None
+            }) {
+                .Some(pc) => pc
+                .None => return rpc_error(id_raw, -32602, "missing params")
+            }
+            let tool_name = params_cur.str_or("name", "") catch {
+                std.json.Bad { .. } => return rpc_error(id_raw, -32602, "missing tool name")
+            }
+            if tool_name.is_empty() {
+                return rpc_error(id_raw, -32602, "missing tool name")
+            }
+            let args_opt = params_cur.opt_field("arguments") catch {
+                std.json.Bad { .. } => .None
+            }
+            let empty_obj = std.bytes.of_str("{}")
+            match args_opt {
+                .Some(ac) => {
+                    let raw_args = ac.raw() catch {
+                        std.json.Bad { .. } => empty_obj.view_of()
+                    }
+                    dispatch_mcp_tool(id_raw, tool_name, raw_args, scope)
+                }
+                .None => dispatch_mcp_tool(id_raw, tool_name, empty_obj.view_of(), scope)
+            }
+        }
+        _ => rpc_error(id_raw, -32601, "method not found: $method")
+    }
+}

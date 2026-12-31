@@ -1,0 +1,355 @@
+namespace todo
+
+/// Todoist priority convention refined at the type level:
+/// 4 = P1 (Urgent/Red), 3 = P2 (High/Orange), 2 = P3 (Medium/Blue), 1 = P4 (Normal).
+pub type Priority = u8 where self >= 1 && self <= 4
+
+pub fn priority_code(p: Priority) -> str {
+    match p {
+        4 => "P1"
+        3 => "P2"
+        2 => "P3"
+        1 => "P4"
+    }
+}
+
+pub fn validate_priority(raw: i64) -> Priority fails { AppError } {
+    if raw < 1 || raw > 4 {
+        fail .InvalidInput { message: "priority must be 1 (P4) through 4 (P1)" }
+    }
+    let .Some(p) = Priority.check(raw.to_u8()) else {
+        fail .InvalidInput { message: "priority must be 1 (P4) through 4 (P1)" }
+    }
+    p
+}
+
+pub fn validate_required_text(field: str, raw: str, max_len: u64) -> str fails { AppError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        fail .InvalidInput { message: "$field cannot be empty" }
+    }
+    if trimmed.len() > max_len {
+        fail .InvalidInput { message: "$field must be $max_len bytes or fewer" }
+    }
+    trimmed
+}
+
+pub fn validate_optional_date(field: str, raw: str) -> str fails { AppError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+    // Accept YYYY-MM-DD or ISO datetime prefix YYYY-MM-DDTHH:MM...
+    let date_part = if trimmed.len() >= 10 { trimmed[0..10].clone() } else { trimmed.clone() }
+    let _ = std.time.parse_date(date_part) catch {
+        std.Malformed { .. } => fail .InvalidInput { message: "$field must be YYYY-MM-DD" }
+    }
+    date_part
+}
+
+@derive(Eq, Show)
+pub enum AppError {
+    InvalidInput { message: str }
+    NotFound { entity: str, id: i64 }
+    Unauthorized
+    Storage { message: str }
+}
+
+@derive(std.Json, sql.Row, Eq, Show)
+pub struct Project {
+    pub id: i64
+    pub name: str
+    pub color: str
+    pub is_inbox: i64
+    pub is_favorite: i64
+    pub sort_order: i64
+    pub external_id: str
+    pub created_at: i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ProjectView {
+    pub id: i64
+    pub name: str
+    pub color: str
+    pub is_inbox: bool
+    pub is_favorite: bool
+    pub sort_order: i64
+    pub open_count: i64
+}
+
+@derive(std.Json, sql.Row, Eq, Show)
+pub struct Section {
+    pub id: i64
+    pub project_id: i64
+    pub name: str
+    pub sort_order: i64
+    pub external_id: str
+}
+
+@derive(std.Json, sql.Row, Eq, Show)
+pub struct Label {
+    pub id: i64
+    pub name: str
+    pub color: str
+    pub is_favorite: i64
+    pub external_id: str
+}
+
+@derive(std.Json, sql.Row, Eq, Show)
+pub struct TaskRow {
+    pub id: i64
+    pub project_id: i64
+    pub section_id: i64
+    pub parent_id: i64
+    pub content: str
+    pub description: str
+    pub priority: i64
+    pub due_date: str
+    pub due_string: str
+    pub is_recurring: i64
+    pub deadline: str
+    pub completed: i64
+    pub completed_at: i64
+    pub sort_order: i64
+    pub external_id: str
+    pub created_at: i64
+    pub updated_at: i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct TaskView {
+    pub id: i64
+    pub project_id: i64
+    pub section_id: i64
+    pub parent_id: i64
+    pub content: str
+    pub description: str
+    pub priority: i64
+    pub priority_code: str
+    pub due_date: str
+    pub due_string: str
+    pub is_recurring: bool
+    pub deadline: str
+    pub completed: bool
+    pub completed_at: i64
+    pub sort_order: i64
+    pub labels: Vec<str>
+    pub created_at: i64
+    pub updated_at: i64
+}
+
+@derive(std.Json, sql.Row, Eq, Show)
+pub struct Comment {
+    pub id: i64
+    pub task_id: i64
+    pub content: str
+    pub created_at: i64
+}
+
+@derive(Copy, std.Json, Eq, Show)
+pub struct ViewCounts {
+    pub inbox: i64
+    pub today: i64
+    pub overdue: i64
+    pub upcoming: i64
+    pub completed: i64
+    pub total_open: i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SyncSnapshot {
+    pub today: str
+    pub server_time_ms: i64
+    pub counts: ViewCounts
+    pub projects: Vec<ProjectView>
+    pub sections: Vec<Section>
+    pub labels: Vec<Label>
+    pub tasks: Vec<TaskView>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CreateProjectInput {
+    pub name: str
+    pub color: str = "charcoal"
+    pub is_favorite: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+pub struct UpdateProjectInput {
+    pub name: Option<str> = .None
+    pub color: Option<str> = .None
+    pub is_favorite: Option<bool> = .None
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CreateSectionInput {
+    pub project_id: i64
+    pub name: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CreateLabelInput {
+    pub name: str
+    pub color: str = "charcoal"
+    pub is_favorite: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+pub struct UpdateLabelInput {
+    pub name: Option<str> = .None
+    pub color: Option<str> = .None
+    pub is_favorite: Option<bool> = .None
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CreateTaskInput {
+    pub content: str
+    pub description: str = ""
+    pub project_id: Option<i64> = .None
+    pub section_id: i64 = 0
+    pub parent_id: i64 = 0
+    pub priority: Option<i64> = .None
+    pub due_date: Option<str> = .None
+    pub due_string: Option<str> = .None
+    pub is_recurring: Option<bool> = .None
+    pub deadline: str = ""
+    pub labels: Vec<str> = []
+    pub quick_add: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+pub struct UpdateTaskInput {
+    pub content: Option<str> = .None
+    pub description: Option<str> = .None
+    pub project_id: Option<i64> = .None
+    pub section_id: Option<i64> = .None
+    pub parent_id: Option<i64> = .None
+    pub priority: Option<i64> = .None
+    pub due_date: Option<str> = .None
+    pub due_string: Option<str> = .None
+    pub is_recurring: Option<bool> = .None
+    pub deadline: Option<str> = .None
+    pub completed: Option<bool> = .None
+    pub labels: Option<Vec<str>> = .None
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ReorderInput {
+    pub ids: Vec<i64>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CreateCommentInput {
+    pub content: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ImportProject {
+    pub external_id: str
+    pub name: str
+    pub color: str = "charcoal"
+    pub is_inbox: bool = false
+    pub is_favorite: bool = false
+    pub sort_order: i64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ImportSection {
+    pub external_id: str
+    pub project_external_id: str
+    pub name: str
+    pub sort_order: i64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ImportLabel {
+    pub external_id: str
+    pub name: str
+    pub color: str = "charcoal"
+    pub is_favorite: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ImportTask {
+    pub external_id: str
+    pub project_external_id: str
+    pub section_external_id: str = ""
+    pub parent_external_id: str = ""
+    pub content: str
+    pub description: str = ""
+    pub priority: i64 = 1
+    pub due_date: str = ""
+    pub due_string: str = ""
+    pub is_recurring: bool = false
+    pub deadline: str = ""
+    pub completed: bool = false
+    pub sort_order: i64 = 0
+    pub labels: Vec<str> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct TodoistImportPayload {
+    pub projects: Vec<ImportProject> = []
+    pub sections: Vec<ImportSection> = []
+    pub labels: Vec<ImportLabel> = []
+    pub tasks: Vec<ImportTask> = []
+}
+
+@derive(Copy, std.Json, Eq, Show)
+pub struct ImportSummary {
+    pub projects_imported: i64
+    pub sections_imported: i64
+    pub labels_imported: i64
+    pub tasks_imported: i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct HealthStatus {
+    pub ok: bool
+    pub app: str
+    pub db: str
+    pub sse: bool
+    pub auth_required: bool
+}
+
+@derive(std.Json, Eq, Show)
+pub struct AppVersionInfo {
+    pub version_code: i64
+    pub version_name: str
+    pub apk_available: bool
+    pub apk_url: str
+    pub linux_version: str
+    pub linux_url: str
+    pub linux_install_url: str
+    pub macos_version: str
+    pub macos_url: str
+    pub macos_install_url: str
+}
+
+pub fn row_to_task_view(r: TaskRow, move labels: Vec<str>) -> TaskView {
+    let code = match Priority.check(r.priority.to_u8()) {
+        .Some(p) => priority_code(p)
+        .None => "P4"
+    }
+    TaskView {
+        id: r.id,
+        project_id: r.project_id,
+        section_id: r.section_id,
+        parent_id: r.parent_id,
+        content: r.content.clone(),
+        description: r.description.clone(),
+        priority: r.priority,
+        priority_code: code,
+        due_date: r.due_date.clone(),
+        due_string: r.due_string.clone(),
+        is_recurring: r.is_recurring != 0,
+        deadline: r.deadline.clone(),
+        completed: r.completed != 0,
+        completed_at: r.completed_at,
+        sort_order: r.sort_order,
+        labels: move labels,
+        created_at: r.created_at,
+        updated_at: r.updated_at,
+    }
+}

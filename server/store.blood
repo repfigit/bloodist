@@ -1,0 +1,1196 @@
+namespace todo
+
+@derive(Copy, sql.Row)
+priv struct IdRow {
+    priv id: i64
+}
+
+@derive(Copy, sql.Row)
+priv struct CountRow {
+    priv n: i64
+}
+
+@derive(sql.Row)
+priv struct TaskLabelRow {
+    priv task_id: i64
+    priv label_name: str
+}
+
+@derive(Copy, sql.Row)
+priv struct ProjectCountRow {
+    priv project_id: i64
+    priv n: i64
+}
+
+pub service TodoStore {
+    fn init() fails { AppError }
+    fn snapshot() -> SyncSnapshot fails { AppError }
+    fn list_projects() -> Vec<ProjectView> fails { AppError }
+    fn create_project(input: CreateProjectInput) -> ProjectView fails { AppError }
+    fn update_project(id: i64, input: UpdateProjectInput) -> ProjectView fails { AppError }
+    fn delete_project(id: i64) fails { AppError }
+    fn list_sections(project_id: Option<i64>) -> Vec<Section> fails { AppError }
+    fn create_section(input: CreateSectionInput) -> Section fails { AppError }
+    fn delete_section(id: i64) fails { AppError }
+    fn list_labels() -> Vec<Label> fails { AppError }
+    fn create_label(input: CreateLabelInput) -> Label fails { AppError }
+    fn update_label(id: i64, input: UpdateLabelInput) -> Label fails { AppError }
+    fn delete_label(id: i64) fails { AppError }
+    fn list_tasks(view: str, project_id: Option<i64>, label: str, query: str) -> Vec<TaskView> fails { AppError }
+    fn get_task(id: i64) -> TaskView fails { AppError }
+    fn create_task(input: CreateTaskInput) -> TaskView fails { AppError }
+    fn update_task(id: i64, input: UpdateTaskInput) -> TaskView fails { AppError }
+    fn complete_task(id: i64) -> TaskView fails { AppError }
+    fn reopen_task(id: i64) -> TaskView fails { AppError }
+    fn reorder_tasks(ids: [i64]) fails { AppError }
+    fn delete_task(id: i64) fails { AppError }
+    fn list_comments(task_id: i64) -> Vec<Comment> fails { AppError }
+    fn create_comment(task_id: i64, content: str) -> Comment fails { AppError }
+    fn delete_comment(id: i64) fails { AppError }
+    fn import_todoist(payload: TodoistImportPayload) -> ImportSummary fails { AppError }
+}
+
+priv fn storage_err(e: sql.Error) -> AppError {
+    AppError.Storage { message: "$e" }
+}
+
+priv fn now_ms() -> i64 needs { std.sys.Clock } {
+    std.time.wall_ns() / 1_000_000
+}
+
+priv fn ensure_inbox() -> i64 needs { sql.Db, std.sys.Clock } fails { AppError } {
+    let rows = try {
+        sql.query_as<IdRow>("SELECT id FROM projects WHERE is_inbox = 1 LIMIT 1", [])?
+    } catch {
+        e => fail storage_err(e)
+    }
+    if !rows.is_empty() {
+        return rows[0].id
+    }
+    let ts = now_ms()
+    let id_rows = try {
+        let _ = sql.exec(
+            "INSERT INTO projects(name, color, is_inbox, is_favorite, sort_order, external_id, created_at) VALUES('Inbox', 'blue', 1, 0, 0, '', ?)",
+            [sql.int(ts)],
+        )?
+        sql.query_as<IdRow>("SELECT last_insert_rowid() AS id", [])?
+    } catch {
+        e => fail storage_err(e)
+    }
+    if id_rows.is_empty() {
+        fail .Storage { message: "failed to create Inbox project" }
+    }
+    id_rows[0].id
+}
+
+priv fn load_task_labels_map() -> Map<i64, Vec<str>> needs { sql.Db } fails { AppError } {
+    let rows = try {
+        sql.query_as<TaskLabelRow>("SELECT task_id, label_name FROM task_labels ORDER BY label_name ASC", [])?
+    } catch {
+        e => fail storage_err(e)
+    }
+    let map: Map<i64, Vec<str>> = Map.new()
+    for row in rows {
+        match map.get_cloned(row.task_id) {
+            .Some(existing) => {
+                let list = existing
+                list.push(row.label_name.clone())
+                map.insert(row.task_id, move list)
+            }
+            .None => {
+                map.insert(row.task_id, [row.label_name.clone()])
+            }
+        }
+    }
+    map
+}
+
+priv fn labels_for_task(task_id: i64) -> Vec<str> needs { sql.Db } fails { AppError } {
+    let rows = try {
+        sql.query_as<TaskLabelRow>(
+            "SELECT task_id, label_name FROM task_labels WHERE task_id = ? ORDER BY label_name ASC",
+            [sql.int(task_id)],
+        )?
+    } catch {
+        e => fail storage_err(e)
+    }
+    let out: Vec<str> = []
+    for r in rows {
+        out.push(r.label_name.clone())
+    }
+    out
+}
+
+priv fn set_task_labels(task_id: i64, labels: [str]) needs { sql.Db } fails { AppError } {
+    try {
+        let _ = sql.exec("DELETE FROM task_labels WHERE task_id = ?", [sql.int(task_id)])?
+    } catch {
+        e => fail storage_err(e)
+    }
+    for raw_label in labels {
+        let name = raw_label.trim()
+        if name.is_empty() {
+            continue
+        }
+        try {
+            let _ = sql.exec(
+                "INSERT OR IGNORE INTO labels(name, color, is_favorite, external_id) VALUES(?, 'charcoal', 0, '')",
+                [sql.text(name)],
+            )?
+            let _ = sql.exec(
+                "INSERT OR IGNORE INTO task_labels(task_id, label_name) VALUES(?, ?)",
+                [sql.int(task_id), sql.text(name)],
+            )?
+        } catch {
+            e => fail storage_err(e)
+        }
+    }
+}
+
+priv fn select_task_row(id: i64) -> TaskRow needs { sql.Db } fails { AppError } {
+    let q = "SELECT id, project_id, section_id, parent_id, content, description, priority, due_date, due_string, is_recurring, deadline, completed, completed_at, sort_order, external_id, created_at, updated_at FROM tasks WHERE id = ?"
+    let rows = try {
+        sql.query_as<TaskRow>(q, [sql.int(id)])?
+    } catch {
+        e => fail storage_err(e)
+    }
+    if rows.is_empty() {
+        fail .NotFound { entity: "task", id }
+    }
+    rows[0].clone()
+}
+
+priv fn select_task_view(id: i64) -> TaskView needs { sql.Db } fails { AppError } {
+    let row = select_task_row(id)?
+    let lbls = labels_for_task(id)?
+    row_to_task_view(row, move lbls)
+}
+
+priv fn load_project_views() -> Vec<ProjectView> needs { sql.Db } fails { AppError } {
+    let projs = try {
+        sql.query_as<Project>(
+            "SELECT id, name, color, is_inbox, is_favorite, sort_order, external_id, created_at FROM projects ORDER BY is_inbox DESC, sort_order ASC, id ASC",
+            [],
+        )?
+    } catch {
+        e => fail storage_err(e)
+    }
+    let counts = try {
+        sql.query_as<ProjectCountRow>(
+            "SELECT project_id, COUNT(*) AS n FROM tasks WHERE completed = 0 GROUP BY project_id",
+            [],
+        )?
+    } catch {
+        e => fail storage_err(e)
+    }
+    let cmap: Map<i64, i64> = Map.new()
+    for c in counts {
+        cmap.insert(c.project_id, c.n)
+    }
+    let out: Vec<ProjectView> = []
+    for p in projs {
+        let open_count = cmap.lookup(p.id) ?? 0
+        out.push(
+            ProjectView {
+                id: p.id,
+                name: p.name.clone(),
+                color: p.color.clone(),
+                is_inbox: p.is_inbox != 0,
+                is_favorite: p.is_favorite != 0,
+                sort_order: p.sort_order,
+                open_count,
+            },
+        )
+    }
+    out
+}
+
+priv fn find_project_by_name(name: str) -> Option<i64> needs { sql.Db } fails { AppError } {
+    let needle = std.text.ascii_lower_str(name.trim())
+    let projs = try {
+        sql.query_as<Project>(
+            "SELECT id, name, color, is_inbox, is_favorite, sort_order, external_id, created_at FROM projects",
+            [],
+        )?
+    } catch {
+        e => fail storage_err(e)
+    }
+    for p in projs {
+        if std.text.ascii_lower_str(p.name) == needle {
+            return .Some(p.id)
+        }
+    }
+    .None
+}
+
+priv fn compute_counts(tasks: [TaskView], inbox_id: i64, today: str) -> ViewCounts {
+    let inbox: i64 = 0
+    let today_n: i64 = 0
+    let overdue: i64 = 0
+    let upcoming: i64 = 0
+    let completed: i64 = 0
+    let total_open: i64 = 0
+    for t in tasks {
+        if t.completed {
+            completed += 1
+        } else {
+            total_open += 1
+            if t.project_id == inbox_id {
+                inbox += 1
+            }
+            if !t.due_date.is_empty() {
+                if t.due_date < today {
+                    overdue += 1
+                    today_n += 1
+                } else if t.due_date == today {
+                    today_n += 1
+                } else {
+                    upcoming += 1
+                }
+            }
+        }
+    }
+    ViewCounts { inbox, today: today_n, overdue, upcoming, completed, total_open }
+}
+
+priv fn load_all_task_views() -> Vec<TaskView> needs { sql.Db } fails { AppError } {
+    let q = "SELECT id, project_id, section_id, parent_id, content, description, priority, due_date, due_string, is_recurring, deadline, completed, completed_at, sort_order, external_id, created_at, updated_at FROM tasks ORDER BY completed ASC, sort_order ASC, id ASC"
+    let rows = try {
+        sql.query_as<TaskRow>(q, [])?
+    } catch {
+        e => fail storage_err(e)
+    }
+    let lmap = load_task_labels_map()?
+    let out: Vec<TaskView> = []
+    for r in rows {
+        let lbls = lmap.get_cloned(r.id) ?? []
+        out.push(row_to_task_view(r, move lbls))
+    }
+    out
+}
+
+pub layer TodoStore.Sqlite: TodoStore needs { sql.Db, std.sys.Clock } {
+    fn init() fails { AppError } {
+        let ddl = r#"
+CREATE TABLE IF NOT EXISTS projects (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    color TEXT NOT NULL DEFAULT 'charcoal',
+    is_inbox INTEGER NOT NULL DEFAULT 0,
+    is_favorite INTEGER NOT NULL DEFAULT 0,
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    external_id TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS sections (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    external_id TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS labels (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL UNIQUE,
+    color TEXT NOT NULL DEFAULT 'charcoal',
+    is_favorite INTEGER NOT NULL DEFAULT 0,
+    external_id TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS tasks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id INTEGER NOT NULL,
+    section_id INTEGER NOT NULL DEFAULT 0,
+    parent_id INTEGER NOT NULL DEFAULT 0,
+    content TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    priority INTEGER NOT NULL DEFAULT 1,
+    due_date TEXT NOT NULL DEFAULT '',
+    due_string TEXT NOT NULL DEFAULT '',
+    is_recurring INTEGER NOT NULL DEFAULT 0,
+    deadline TEXT NOT NULL DEFAULT '',
+    completed INTEGER NOT NULL DEFAULT 0,
+    completed_at INTEGER NOT NULL DEFAULT 0,
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    external_id TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS task_labels (
+    task_id INTEGER NOT NULL,
+    label_name TEXT NOT NULL,
+    PRIMARY KEY (task_id, label_name)
+);
+
+CREATE TABLE IF NOT EXISTS comments (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id INTEGER NOT NULL,
+    content TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_tasks_project ON tasks(project_id);
+CREATE INDEX IF NOT EXISTS idx_tasks_due ON tasks(due_date);
+CREATE INDEX IF NOT EXISTS idx_tasks_external ON tasks(external_id);
+CREATE INDEX IF NOT EXISTS idx_projects_external ON projects(external_id);
+"#
+        try {
+            sql.exec_script(ddl)?
+        } catch {
+            e => fail storage_err(e)
+        }
+        let _ = ensure_inbox()?
+    }
+
+    fn snapshot() -> SyncSnapshot fails { AppError } {
+        let inbox_id = ensure_inbox()?
+        let today = today_iso()
+        let projects = load_project_views()?
+        let sections = try {
+            sql.query_as<Section>(
+                "SELECT id, project_id, name, sort_order, external_id FROM sections ORDER BY sort_order ASC, id ASC",
+                [],
+            )?
+        } catch {
+            e => fail storage_err(e)
+        }
+        let labels = try {
+            sql.query_as<Label>(
+                "SELECT id, name, color, is_favorite, external_id FROM labels ORDER BY name ASC",
+                [],
+            )?
+        } catch {
+            e => fail storage_err(e)
+        }
+        let tasks = load_all_task_views()?
+        let counts = compute_counts(tasks.view_of(), inbox_id, today)
+        SyncSnapshot {
+            today,
+            server_time_ms: now_ms(),
+            counts,
+            projects: move projects,
+            sections: move sections,
+            labels: move labels,
+            tasks: move tasks,
+        }
+    }
+
+    fn list_projects() -> Vec<ProjectView> fails { AppError } {
+        load_project_views()?
+    }
+
+    fn create_project(input: CreateProjectInput) -> ProjectView fails { AppError } {
+        let name = validate_required_text("project name", input.name, 120u64)?
+        let color = if input.color.trim().is_empty() { "charcoal" } else { input.color.trim() }
+        let fav: i64 = if input.is_favorite { 1 } else { 0 }
+        let ts = now_ms()
+        let sort_order = try {
+            let rows = sql.query_as<CountRow>("SELECT COALESCE(MAX(sort_order), 0) + 10 AS n FROM projects", [])?
+            if rows.is_empty() { 10 } else { rows[0].n }
+        } catch {
+            e => fail storage_err(e)
+        }
+        let id_rows = try {
+            let _ = sql.exec(
+                "INSERT INTO projects(name, color, is_inbox, is_favorite, sort_order, external_id, created_at) VALUES(?, ?, 0, ?, ?, '', ?)",
+                [sql.text(name), sql.text(color), sql.int(fav), sql.int(sort_order), sql.int(ts)],
+            )?
+            sql.query_as<IdRow>("SELECT last_insert_rowid() AS id", [])?
+        } catch {
+            e => fail storage_err(e)
+        }
+        if id_rows.is_empty() {
+            fail .Storage { message: "failed to read created project id" }
+        }
+        ProjectView {
+            id: id_rows[0].id,
+            name,
+            color,
+            is_inbox: false,
+            is_favorite: input.is_favorite,
+            sort_order,
+            open_count: 0,
+        }
+    }
+
+    fn update_project(id: i64, input: UpdateProjectInput) -> ProjectView fails { AppError } {
+        let rows = try {
+            sql.query_as<Project>(
+                "SELECT id, name, color, is_inbox, is_favorite, sort_order, external_id, created_at FROM projects WHERE id = ?",
+                [sql.int(id)],
+            )?
+        } catch {
+            e => fail storage_err(e)
+        }
+        if rows.is_empty() {
+            fail .NotFound { entity: "project", id }
+        }
+        let cur = rows[0].clone()
+        let next_name = match input.name {
+            .Some(n) => validate_required_text("project name", n, 120u64)?
+            .None => cur.name.clone()
+        }
+        let next_color = match input.color {
+            .Some(c) => if c.trim().is_empty() { cur.color.clone() } else { c.trim() }
+            .None => cur.color.clone()
+        }
+        let next_fav: i64 = match input.is_favorite {
+            .Some(f) => if f { 1 } else { 0 }
+            .None => cur.is_favorite
+        }
+        try {
+            let _ = sql.exec(
+                "UPDATE projects SET name = ?, color = ?, is_favorite = ? WHERE id = ?",
+                [sql.text(next_name), sql.text(next_color), sql.int(next_fav), sql.int(id)],
+            )?
+        } catch {
+            e => fail storage_err(e)
+        }
+        let open_rows = try {
+            sql.query_as<CountRow>(
+                "SELECT COUNT(*) AS n FROM tasks WHERE project_id = ? AND completed = 0",
+                [sql.int(id)],
+            )?
+        } catch {
+            e => fail storage_err(e)
+        }
+        let open_count = if open_rows.is_empty() { 0 } else { open_rows[0].n }
+        ProjectView {
+            id,
+            name: next_name,
+            color: next_color,
+            is_inbox: cur.is_inbox != 0,
+            is_favorite: next_fav != 0,
+            sort_order: cur.sort_order,
+            open_count,
+        }
+    }
+
+    fn delete_project(id: i64) fails { AppError } {
+        let inbox_id = ensure_inbox()?
+        if id == inbox_id {
+            fail .InvalidInput { message: "cannot delete Inbox project" }
+        }
+        let affected = try {
+            let _ = sql.exec("UPDATE tasks SET project_id = ?, section_id = 0 WHERE project_id = ?", [sql.int(inbox_id), sql.int(id)])?
+            let _ = sql.exec("DELETE FROM sections WHERE project_id = ?", [sql.int(id)])?
+            sql.exec("DELETE FROM projects WHERE id = ?", [sql.int(id)])?
+        } catch {
+            e => fail storage_err(e)
+        }
+        if affected == 0 {
+            fail .NotFound { entity: "project", id }
+        }
+    }
+
+    fn list_sections(project_id: Option<i64>) -> Vec<Section> fails { AppError } {
+        try {
+            match project_id {
+                .Some(pid) => sql.query_as<Section>(
+                    "SELECT id, project_id, name, sort_order, external_id FROM sections WHERE project_id = ? ORDER BY sort_order ASC, id ASC",
+                    [sql.int(pid)],
+                )?
+                .None => sql.query_as<Section>(
+                    "SELECT id, project_id, name, sort_order, external_id FROM sections ORDER BY sort_order ASC, id ASC",
+                    [],
+                )?
+            }
+        } catch {
+            e => fail storage_err(e)
+        }
+    }
+
+    fn create_section(input: CreateSectionInput) -> Section fails { AppError } {
+        let name = validate_required_text("section name", input.name, 120u64)?
+        let sort_order = try {
+            let rows = sql.query_as<CountRow>(
+                "SELECT COALESCE(MAX(sort_order), 0) + 10 AS n FROM sections WHERE project_id = ?",
+                [sql.int(input.project_id)],
+            )?
+            if rows.is_empty() { 10 } else { rows[0].n }
+        } catch {
+            e => fail storage_err(e)
+        }
+        let id_rows = try {
+            let _ = sql.exec(
+                "INSERT INTO sections(project_id, name, sort_order, external_id) VALUES(?, ?, ?, '')",
+                [sql.int(input.project_id), sql.text(name), sql.int(sort_order)],
+            )?
+            sql.query_as<IdRow>("SELECT last_insert_rowid() AS id", [])?
+        } catch {
+            e => fail storage_err(e)
+        }
+        if id_rows.is_empty() {
+            fail .Storage { message: "failed to read created section id" }
+        }
+        Section {
+            id: id_rows[0].id,
+            project_id: input.project_id,
+            name,
+            sort_order,
+            external_id: "",
+        }
+    }
+
+    fn delete_section(id: i64) fails { AppError } {
+        let affected = try {
+            let _ = sql.exec("UPDATE tasks SET section_id = 0 WHERE section_id = ?", [sql.int(id)])?
+            sql.exec("DELETE FROM sections WHERE id = ?", [sql.int(id)])?
+        } catch {
+            e => fail storage_err(e)
+        }
+        if affected == 0 {
+            fail .NotFound { entity: "section", id }
+        }
+    }
+
+    fn list_labels() -> Vec<Label> fails { AppError } {
+        try {
+            sql.query_as<Label>(
+                "SELECT id, name, color, is_favorite, external_id FROM labels ORDER BY name ASC",
+                [],
+            )?
+        } catch {
+            e => fail storage_err(e)
+        }
+    }
+
+    fn create_label(input: CreateLabelInput) -> Label fails { AppError } {
+        let name = validate_required_text("label name", input.name, 64u64)?
+        let color = if input.color.trim().is_empty() { "charcoal" } else { input.color.trim() }
+        let fav: i64 = if input.is_favorite { 1 } else { 0 }
+        let rows = try {
+            let _ = sql.exec(
+                "INSERT OR IGNORE INTO labels(name, color, is_favorite, external_id) VALUES(?, ?, ?, '')",
+                [sql.text(name), sql.text(color), sql.int(fav)],
+            )?
+            sql.query_as<Label>(
+                "SELECT id, name, color, is_favorite, external_id FROM labels WHERE name = ?",
+                [sql.text(name)],
+            )?
+        } catch {
+            e => fail storage_err(e)
+        }
+        if rows.is_empty() {
+            fail .Storage { message: "failed to load label" }
+        }
+        rows[0].clone()
+    }
+
+    fn update_label(id: i64, input: UpdateLabelInput) -> Label fails { AppError } {
+        let rows = try {
+            sql.query_as<Label>(
+                "SELECT id, name, color, is_favorite, external_id FROM labels WHERE id = ?",
+                [sql.int(id)],
+            )?
+        } catch {
+            e => fail storage_err(e)
+        }
+        if rows.is_empty() {
+            fail .NotFound { entity: "label", id }
+        }
+        let cur = rows[0].clone()
+        let next_name = match input.name {
+            .Some(n) => validate_required_text("label name", n, 64u64)?
+            .None => cur.name.clone()
+        }
+        let next_color = match input.color {
+            .Some(c) => if c.trim().is_empty() { cur.color.clone() } else { c.trim() }
+            .None => cur.color.clone()
+        }
+        let next_fav: i64 = match input.is_favorite {
+            .Some(f) => if f { 1 } else { 0 }
+            .None => cur.is_favorite
+        }
+        try {
+            let _ = sql.exec(
+                "UPDATE labels SET name = ?, color = ?, is_favorite = ? WHERE id = ?",
+                [sql.text(next_name), sql.text(next_color), sql.int(next_fav), sql.int(id)],
+            )?
+            if next_name != cur.name {
+                let _ = sql.exec(
+                    "UPDATE task_labels SET label_name = ? WHERE label_name = ?",
+                    [sql.text(next_name), sql.text(cur.name)],
+                )?
+            }
+        } catch {
+            e => fail storage_err(e)
+        }
+        Label {
+            id,
+            name: next_name,
+            color: next_color,
+            is_favorite: next_fav,
+            external_id: cur.external_id,
+        }
+    }
+
+    fn delete_label(id: i64) fails { AppError } {
+        let rows = try {
+            sql.query_as<Label>(
+                "SELECT id, name, color, is_favorite, external_id FROM labels WHERE id = ?",
+                [sql.int(id)],
+            )?
+        } catch {
+            e => fail storage_err(e)
+        }
+        if rows.is_empty() {
+            fail .NotFound { entity: "label", id }
+        }
+        let lname = rows[0].name.clone()
+        try {
+            let _ = sql.exec("DELETE FROM task_labels WHERE label_name = ?", [sql.text(lname)])?
+            let _ = sql.exec("DELETE FROM labels WHERE id = ?", [sql.int(id)])?
+        } catch {
+            e => fail storage_err(e)
+        }
+    }
+
+    fn list_tasks(view: str, project_id: Option<i64>, label: str, query: str) -> Vec<TaskView> fails { AppError } {
+        let inbox_id = ensure_inbox()?
+        let today = today_iso()
+        let all = load_all_task_views()?
+        let q_low = std.text.ascii_lower_str(query.trim())
+        let lbl_low = std.text.ascii_lower_str(label.trim())
+        let out: Vec<TaskView> = []
+        for t in all {
+            let keep = match view {
+                "completed" => t.completed
+                "inbox" => !t.completed && t.project_id == inbox_id
+                "today" => !t.completed && !t.due_date.is_empty() && t.due_date <= today
+                "upcoming" => !t.completed && !t.due_date.is_empty() && t.due_date >= today
+                "all" => true
+                _ => !t.completed
+            }
+            if !keep {
+                continue
+            }
+            if project_id is .Some(pid) {
+                if t.project_id != pid {
+                    continue
+                }
+            }
+            if !lbl_low.is_empty() {
+                let matched_lbl = for l in t.labels {
+                    if std.text.ascii_lower_str(l) == lbl_low {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !matched_lbl {
+                    continue
+                }
+            }
+            if !q_low.is_empty() {
+                let hay_c = std.text.ascii_lower_str(t.content)
+                let hay_d = std.text.ascii_lower_str(t.description)
+                if !hay_c.contains(q_low) && !hay_d.contains(q_low) {
+                    continue
+                }
+            }
+            out.push(t.clone())
+        }
+        out
+    }
+
+    fn get_task(id: i64) -> TaskView fails { AppError } {
+        select_task_view(id)?
+    }
+
+    fn create_task(input: CreateTaskInput) -> TaskView fails { AppError } {
+        let inbox_id = ensure_inbox()?
+        let today = today_date()
+
+        let content_raw = input.content.clone()
+        let prio_opt = input.priority
+        let due_date_opt = input.due_date.clone()
+        let due_str_opt = input.due_string.clone()
+        let recurring_val = input.is_recurring ?? false
+        let project_id = input.project_id ?? inbox_id
+        let labels_list: Vec<str> = []
+        for l in input.labels {
+            labels_list.push(l.clone())
+        }
+
+        if input.quick_add {
+            let parsed = parse_quick_add(content_raw, today)
+            content_raw = parsed.content
+            if prio_opt is .None {
+                prio_opt = parsed.priority
+            }
+            if due_date_opt is .None {
+                due_date_opt = parsed.due_date
+            }
+            if due_str_opt is .None {
+                due_str_opt = parsed.due_string
+            }
+            if input.is_recurring is .None && parsed.is_recurring {
+                recurring_val = true
+            }
+            if input.project_id is .None {
+                if parsed.project_name is .Some(pname) {
+                    if find_project_by_name(pname)? is .Some(pid) {
+                        project_id = pid
+                    }
+                }
+            }
+            for pl in parsed.labels {
+                labels_list.push(pl.clone())
+            }
+        }
+
+        let content = validate_required_text("task content", content_raw, 500u64)?
+        let description = input.description.trim()
+        if description.len() > 8000u64 {
+            fail .InvalidInput { message: "description must be 8000 bytes or fewer" }
+        }
+        let prio = validate_priority(prio_opt ?? 1)?
+        let due_date = validate_optional_date("due_date", due_date_opt ?? "")?
+        let due_string = (due_str_opt ?? "").trim()
+        let deadline = validate_optional_date("deadline", input.deadline)?
+        let is_rec_i: i64 = if recurring_val { 1 } else { 0 }
+
+        // If recurring with due_string but no due_date, seed initial due_date
+        if recurring_val && due_date.is_empty() && !due_string.is_empty() {
+            due_date = next_recurring_date(due_string, "", today)
+        }
+
+        let next_pos = try {
+            let rows = sql.query_as<CountRow>("SELECT COALESCE(MIN(sort_order), 10) - 10 AS n FROM tasks", [])?
+            if rows.is_empty() { 0 } else { rows[0].n }
+        } catch {
+            e => fail storage_err(e)
+        }
+        let ts = now_ms()
+        let p_i64: i64 = prio.to_u64().to_i64()
+        let id_rows = try {
+            let _ = sql.exec(
+                "INSERT INTO tasks(project_id, section_id, parent_id, content, description, priority, due_date, due_string, is_recurring, deadline, completed, completed_at, sort_order, external_id, created_at, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, '', ?, ?)",
+                [
+                    sql.int(project_id),
+                    sql.int(input.section_id),
+                    sql.int(input.parent_id),
+                    sql.text(content),
+                    sql.text(description),
+                    sql.int(p_i64),
+                    sql.text(due_date),
+                    sql.text(due_string),
+                    sql.int(is_rec_i),
+                    sql.text(deadline),
+                    sql.int(next_pos),
+                    sql.int(ts),
+                    sql.int(ts),
+                ],
+            )?
+            sql.query_as<IdRow>("SELECT last_insert_rowid() AS id", [])?
+        } catch {
+            e => fail storage_err(e)
+        }
+        if id_rows.is_empty() {
+            fail .Storage { message: "failed to read created task id" }
+        }
+        let new_id = id_rows[0].id
+        if !labels_list.is_empty() {
+            set_task_labels(new_id, labels_list.view_of())?
+        }
+        select_task_view(new_id)?
+    }
+
+    fn update_task(id: i64, input: UpdateTaskInput) -> TaskView fails { AppError } {
+        let cur = select_task_row(id)?
+        let next_content = match input.content {
+            .Some(c) => validate_required_text("task content", c, 500u64)?
+            .None => cur.content.clone()
+        }
+        let next_desc = match input.description {
+            .Some(d) => {
+                let t = d.trim()
+                if t.len() > 8000u64 {
+                    fail .InvalidInput { message: "description must be 8000 bytes or fewer" }
+                }
+                t
+            }
+            .None => cur.description.clone()
+        }
+        let next_project = input.project_id ?? cur.project_id
+        let next_section = input.section_id ?? cur.section_id
+        let next_parent = input.parent_id ?? cur.parent_id
+        let next_prio: i64 = match input.priority {
+            .Some(p) => validate_priority(p)?.to_u64().to_i64()
+            .None => cur.priority
+        }
+        let next_due = match input.due_date {
+            .Some(d) => validate_optional_date("due_date", d)?
+            .None => cur.due_date.clone()
+        }
+        let next_due_str = match input.due_string {
+            .Some(s) => s.trim()
+            .None => cur.due_string.clone()
+        }
+        let next_rec: i64 = match input.is_recurring {
+            .Some(r) => if r { 1 } else { 0 }
+            .None => cur.is_recurring
+        }
+        let next_deadline = match input.deadline {
+            .Some(d) => validate_optional_date("deadline", d)?
+            .None => cur.deadline.clone()
+        }
+        let ts = now_ms()
+        let next_completed: i64 = match input.completed {
+            .Some(flag) => if flag { 1 } else { 0 }
+            .None => cur.completed
+        }
+        let next_completed_at: i64 = if next_completed == 1 && cur.completed == 0 {
+            ts
+        } else if next_completed == 0 {
+            0
+        } else {
+            cur.completed_at
+        }
+        try {
+            let _ = sql.exec(
+                "UPDATE tasks SET project_id = ?, section_id = ?, parent_id = ?, content = ?, description = ?, priority = ?, due_date = ?, due_string = ?, is_recurring = ?, deadline = ?, completed = ?, completed_at = ?, updated_at = ? WHERE id = ?",
+                [
+                    sql.int(next_project),
+                    sql.int(next_section),
+                    sql.int(next_parent),
+                    sql.text(next_content),
+                    sql.text(next_desc),
+                    sql.int(next_prio),
+                    sql.text(next_due),
+                    sql.text(next_due_str),
+                    sql.int(next_rec),
+                    sql.text(next_deadline),
+                    sql.int(next_completed),
+                    sql.int(next_completed_at),
+                    sql.int(ts),
+                    sql.int(id),
+                ],
+            )?
+        } catch {
+            e => fail storage_err(e)
+        }
+        if input.labels is .Some(lbls) {
+            set_task_labels(id, lbls.view_of())?
+        }
+        select_task_view(id)?
+    }
+
+    fn complete_task(id: i64) -> TaskView fails { AppError } {
+        let cur = select_task_row(id)?
+        let ts = now_ms()
+        if cur.is_recurring != 0 && !cur.due_string.is_empty() {
+            let next_due = next_recurring_date(cur.due_string, cur.due_date, today_date())
+            try {
+                let _ = sql.exec(
+                    "UPDATE tasks SET due_date = ?, completed = 0, completed_at = 0, updated_at = ? WHERE id = ?",
+                    [sql.text(next_due), sql.int(ts), sql.int(id)],
+                )?
+            } catch {
+                e => fail storage_err(e)
+            }
+            return select_task_view(id)?
+        }
+        try {
+            let _ = sql.exec(
+                "UPDATE tasks SET completed = 1, completed_at = ?, updated_at = ? WHERE id = ?",
+                [sql.int(ts), sql.int(ts), sql.int(id)],
+            )?
+        } catch {
+            e => fail storage_err(e)
+        }
+        select_task_view(id)?
+    }
+
+    fn reopen_task(id: i64) -> TaskView fails { AppError } {
+        let _ = select_task_row(id)?
+        let ts = now_ms()
+        try {
+            let _ = sql.exec(
+                "UPDATE tasks SET completed = 0, completed_at = 0, updated_at = ? WHERE id = ?",
+                [sql.int(ts), sql.int(id)],
+            )?
+        } catch {
+            e => fail storage_err(e)
+        }
+        select_task_view(id)?
+    }
+
+    fn reorder_tasks(ids: [i64]) fails { AppError } {
+        let pos: i64 = 10
+        let ts = now_ms()
+        for id in ids {
+            try {
+                let _ = sql.exec(
+                    "UPDATE tasks SET sort_order = ?, updated_at = ? WHERE id = ?",
+                    [sql.int(pos), sql.int(ts), sql.int(id)],
+                )?
+            } catch {
+                e => fail storage_err(e)
+            }
+            pos += 10
+        }
+    }
+
+    fn delete_task(id: i64) fails { AppError } {
+        let affected = try {
+            let _ = sql.exec("DELETE FROM task_labels WHERE task_id = ?", [sql.int(id)])?
+            let _ = sql.exec("DELETE FROM comments WHERE task_id = ?", [sql.int(id)])?
+            let _ = sql.exec("UPDATE tasks SET parent_id = 0 WHERE parent_id = ?", [sql.int(id)])?
+            sql.exec("DELETE FROM tasks WHERE id = ?", [sql.int(id)])?
+        } catch {
+            e => fail storage_err(e)
+        }
+        if affected == 0 {
+            fail .NotFound { entity: "task", id }
+        }
+    }
+
+    fn list_comments(task_id: i64) -> Vec<Comment> fails { AppError } {
+        let _ = select_task_row(task_id)?
+        try {
+            sql.query_as<Comment>(
+                "SELECT id, task_id, content, created_at FROM comments WHERE task_id = ? ORDER BY created_at ASC, id ASC",
+                [sql.int(task_id)],
+            )?
+        } catch {
+            e => fail storage_err(e)
+        }
+    }
+
+    fn create_comment(task_id: i64, content: str) -> Comment fails { AppError } {
+        let _ = select_task_row(task_id)?
+        let text = validate_required_text("comment", content, 4000u64)?
+        let ts = now_ms()
+        let id_rows = try {
+            let _ = sql.exec(
+                "INSERT INTO comments(task_id, content, created_at) VALUES(?, ?, ?)",
+                [sql.int(task_id), sql.text(text), sql.int(ts)],
+            )?
+            sql.query_as<IdRow>("SELECT last_insert_rowid() AS id", [])?
+        } catch {
+            e => fail storage_err(e)
+        }
+        if id_rows.is_empty() {
+            fail .Storage { message: "failed to read created comment id" }
+        }
+        Comment { id: id_rows[0].id, task_id, content: text, created_at: ts }
+    }
+
+    fn delete_comment(id: i64) fails { AppError } {
+        let affected = try {
+            sql.exec("DELETE FROM comments WHERE id = ?", [sql.int(id)])?
+        } catch {
+            e => fail storage_err(e)
+        }
+        if affected == 0 {
+            fail .NotFound { entity: "comment", id }
+        }
+    }
+
+    fn import_todoist(payload: TodoistImportPayload) -> ImportSummary fails { AppError } {
+        let inbox_id = ensure_inbox()?
+        let ts = now_ms()
+        let proj_map: Map<str, i64> = Map.new()
+        let sec_map: Map<str, i64> = Map.new()
+        let task_map: Map<str, i64> = Map.new()
+        let projects_imported: i64 = 0
+        let sections_imported: i64 = 0
+        let labels_imported: i64 = 0
+        let tasks_imported: i64 = 0
+
+        // 1. Upsert projects by external_id (mapping Inbox to existing Inbox row)
+        for p in payload.projects {
+            if p.is_inbox {
+                try {
+                    let _ = sql.exec(
+                        "UPDATE projects SET external_id = ?, color = ? WHERE id = ?",
+                        [sql.text(p.external_id), sql.text(p.color), sql.int(inbox_id)],
+                    )?
+                } catch {
+                    e => fail storage_err(e)
+                }
+                proj_map.insert(p.external_id.clone(), inbox_id)
+                projects_imported += 1
+                continue
+            }
+            let existing = try {
+                sql.query_as<IdRow>("SELECT id FROM projects WHERE external_id = ? AND external_id != '' LIMIT 1", [sql.text(p.external_id)])?
+            } catch {
+                e => fail storage_err(e)
+            }
+            if !existing.is_empty() {
+                let pid = existing[0].id
+                let fav: i64 = if p.is_favorite { 1 } else { 0 }
+                try {
+                    let _ = sql.exec(
+                        "UPDATE projects SET name = ?, color = ?, is_favorite = ?, sort_order = ? WHERE id = ?",
+                        [sql.text(p.name), sql.text(p.color), sql.int(fav), sql.int(p.sort_order), sql.int(pid)],
+                    )?
+                } catch {
+                    e => fail storage_err(e)
+                }
+                proj_map.insert(p.external_id.clone(), pid)
+                projects_imported += 1
+            } else {
+                let fav: i64 = if p.is_favorite { 1 } else { 0 }
+                let id_rows = try {
+                    let _ = sql.exec(
+                        "INSERT INTO projects(name, color, is_inbox, is_favorite, sort_order, external_id, created_at) VALUES(?, ?, 0, ?, ?, ?, ?)",
+                        [sql.text(p.name), sql.text(p.color), sql.int(fav), sql.int(p.sort_order), sql.text(p.external_id), sql.int(ts)],
+                    )?
+                    sql.query_as<IdRow>("SELECT last_insert_rowid() AS id", [])?
+                } catch {
+                    e => fail storage_err(e)
+                }
+                if !id_rows.is_empty() {
+                    proj_map.insert(p.external_id.clone(), id_rows[0].id)
+                    projects_imported += 1
+                }
+            }
+        }
+
+        // 2. Upsert sections
+        for s in payload.sections {
+            let pid = proj_map.lookup(s.project_external_id) ?? inbox_id
+            let existing = try {
+                sql.query_as<IdRow>("SELECT id FROM sections WHERE external_id = ? AND external_id != '' LIMIT 1", [sql.text(s.external_id)])?
+            } catch {
+                e => fail storage_err(e)
+            }
+            if !existing.is_empty() {
+                sec_map.insert(s.external_id.clone(), existing[0].id)
+                sections_imported += 1
+            } else {
+                let id_rows = try {
+                    let _ = sql.exec(
+                        "INSERT INTO sections(project_id, name, sort_order, external_id) VALUES(?, ?, ?, ?)",
+                        [sql.int(pid), sql.text(s.name), sql.int(s.sort_order), sql.text(s.external_id)],
+                    )?
+                    sql.query_as<IdRow>("SELECT last_insert_rowid() AS id", [])?
+                } catch {
+                    e => fail storage_err(e)
+                }
+                if !id_rows.is_empty() {
+                    sec_map.insert(s.external_id.clone(), id_rows[0].id)
+                    sections_imported += 1
+                }
+            }
+        }
+
+        // 3. Upsert labels
+        for l in payload.labels {
+            let fav: i64 = if l.is_favorite { 1 } else { 0 }
+            try {
+                let _ = sql.exec(
+                    "INSERT OR IGNORE INTO labels(name, color, is_favorite, external_id) VALUES(?, ?, ?, ?)",
+                    [sql.text(l.name), sql.text(l.color), sql.int(fav), sql.text(l.external_id)],
+                )?
+            } catch {
+                e => fail storage_err(e)
+            }
+            labels_imported += 1
+        }
+
+        // 4. Upsert tasks (first pass: insert/update rows; second pass: link parent_id)
+        for t in payload.tasks {
+            let pid = proj_map.lookup(t.project_external_id) ?? inbox_id
+            let sid = if t.section_external_id.is_empty() { 0 } else { sec_map.lookup(t.section_external_id) ?? 0 }
+            let prio = if t.priority >= 1 && t.priority <= 4 { t.priority } else { 1 }
+            let due_date = if t.due_date.len() >= 10 { t.due_date[0..10].clone() } else { t.due_date.clone() }
+            let deadline = if t.deadline.len() >= 10 { t.deadline[0..10].clone() } else { t.deadline.clone() }
+            let rec_i: i64 = if t.is_recurring { 1 } else { 0 }
+            let comp_i: i64 = if t.completed { 1 } else { 0 }
+            let existing = try {
+                sql.query_as<IdRow>("SELECT id FROM tasks WHERE external_id = ? AND external_id != '' LIMIT 1", [sql.text(t.external_id)])?
+            } catch {
+                e => fail storage_err(e)
+            }
+            if !existing.is_empty() {
+                let tid = existing[0].id
+                try {
+                    let _ = sql.exec(
+                        "UPDATE tasks SET project_id = ?, section_id = ?, content = ?, description = ?, priority = ?, due_date = ?, due_string = ?, is_recurring = ?, deadline = ?, completed = ?, sort_order = ?, updated_at = ? WHERE id = ?",
+                        [
+                            sql.int(pid),
+                            sql.int(sid),
+                            sql.text(t.content),
+                            sql.text(t.description),
+                            sql.int(prio),
+                            sql.text(due_date),
+                            sql.text(t.due_string),
+                            sql.int(rec_i),
+                            sql.text(deadline),
+                            sql.int(comp_i),
+                            sql.int(t.sort_order),
+                            sql.int(ts),
+                            sql.int(tid),
+                        ],
+                    )?
+                } catch {
+                    e => fail storage_err(e)
+                }
+                set_task_labels(tid, t.labels.view_of())?
+                task_map.insert(t.external_id.clone(), tid)
+                tasks_imported += 1
+            } else {
+                let id_rows = try {
+                    let _ = sql.exec(
+                        "INSERT INTO tasks(project_id, section_id, parent_id, content, description, priority, due_date, due_string, is_recurring, deadline, completed, completed_at, sort_order, external_id, created_at, updated_at) VALUES(?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)",
+                        [
+                            sql.int(pid),
+                            sql.int(sid),
+                            sql.text(t.content),
+                            sql.text(t.description),
+                            sql.int(prio),
+                            sql.text(due_date),
+                            sql.text(t.due_string),
+                            sql.int(rec_i),
+                            sql.text(deadline),
+                            sql.int(comp_i),
+                            sql.int(t.sort_order),
+                            sql.text(t.external_id),
+                            sql.int(ts),
+                            sql.int(ts),
+                        ],
+                    )?
+                    sql.query_as<IdRow>("SELECT last_insert_rowid() AS id", [])?
+                } catch {
+                    e => fail storage_err(e)
+                }
+                if !id_rows.is_empty() {
+                    let tid = id_rows[0].id
+                    set_task_labels(tid, t.labels.view_of())?
+                    task_map.insert(t.external_id.clone(), tid)
+                    tasks_imported += 1
+                }
+            }
+        }
+
+        // Second pass: resolve subtask parent links
+        for t in payload.tasks {
+            if !t.parent_external_id.is_empty() {
+                if task_map.lookup(t.external_id) is .Some(tid) {
+                    if task_map.lookup(t.parent_external_id) is .Some(parent_id) {
+                        try {
+                            let _ = sql.exec("UPDATE tasks SET parent_id = ? WHERE id = ?", [sql.int(parent_id), sql.int(tid)])?
+                        } catch {
+                            e => fail storage_err(e)
+                        }
+                    }
+                }
+            }
+        }
+
+        ImportSummary {
+            projects_imported,
+            sections_imported,
+            labels_imported,
+            tasks_imported,
+        }
+    }
+}

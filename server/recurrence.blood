@@ -1,0 +1,365 @@
+namespace todo
+
+/// Returns today's date (`YYYY-MM-DD`) in local time (falling back to UTC).
+pub fn today_date() -> std.time.Date needs { std.sys.Clock } {
+    let ts = std.time.Timestamp { ns: std.time.wall_ns() }
+    let dt = try {
+        std.time.local(ts)?
+    } catch {
+        std.sys.IoError { .. } => std.time.utc(ts)
+    }
+    dt.date
+}
+
+pub fn today_iso() -> str needs { std.sys.Clock } {
+    std.time.format_date(today_date())
+}
+
+priv fn weekday_index(w: std.time.Weekday) -> i64 {
+    match w {
+        .Mon => 0
+        .Tue => 1
+        .Wed => 2
+        .Thu => 3
+        .Fri => 4
+        .Sat => 5
+        .Sun => 6
+    }
+}
+
+priv fn parse_weekday_word(word: str) -> Option<i64> {
+    let w = std.text.ascii_lower_str(word)
+    match w {
+        "mon" | "monday" => .Some(0)
+        "tue" | "tues" | "tuesday" => .Some(1)
+        "wed" | "wednesday" => .Some(2)
+        "thu" | "thur" | "thurs" | "thursday" => .Some(3)
+        "fri" | "friday" => .Some(4)
+        "sat" | "saturday" => .Some(5)
+        "sun" | "sunday" => .Some(6)
+        _ => .None
+    }
+}
+
+priv fn parse_month_word(word: str) -> Option<u8> {
+    let w = std.text.ascii_lower_str(word)
+    match w {
+        "jan" | "january" => .Some(1u8)
+        "feb" | "february" => .Some(2u8)
+        "mar" | "march" => .Some(3u8)
+        "apr" | "april" => .Some(4u8)
+        "may" => .Some(5u8)
+        "jun" | "june" => .Some(6u8)
+        "jul" | "july" => .Some(7u8)
+        "aug" | "august" => .Some(8u8)
+        "sep" | "sept" | "september" => .Some(9u8)
+        "oct" | "october" => .Some(10u8)
+        "nov" | "november" => .Some(11u8)
+        "dec" | "december" => .Some(12u8)
+        _ => .None
+    }
+}
+
+priv fn strip_ordinal_suffix(raw: str) -> str {
+    let s = std.text.ascii_lower_str(raw)
+    if s.len() > 2 && (s.ends_with("st") || s.ends_with("nd") || s.ends_with("rd") || s.ends_with("th")) {
+        return s[0..s.len() - 2].clone()
+    }
+    s
+}
+
+priv fn next_weekday_after(base: std.time.Date, target: i64, strict: bool) -> std.time.Date {
+    let cur = weekday_index(std.time.weekday(base))
+    let delta = (target - cur + 7) % 7
+    let step = if delta == 0 && strict { 7 } else { delta }
+    std.time.add_days(base, step)
+}
+
+priv fn make_clamped_date(year: i32, month_raw: u8, day_raw: u8) -> Option<std.time.Date> {
+    let .Some(m) = std.time.Month.check(month_raw) else { return .None }
+    let max_d = std.time.days_in_month(year, m)
+    let clamped = if day_raw > max_d { max_d } else if day_raw < 1u8 { 1u8 } else { day_raw }
+    let .Some(d) = std.time.Day.check(clamped) else { return .None }
+    let built = std.time.date(year, m, d) catch {
+        std.Malformed { .. } => return .None
+    }
+    .Some(built)
+}
+
+/// Computes the next `YYYY-MM-DD` due date for a recurring Todoist `due_string`
+/// (e.g., `"every day"`, `"every 3 days"`, `"every week"`, `"every weekday"`,
+/// `"every mon"`, `"every month"`, `"every year"`, `"every 1st Mar"`).
+pub fn next_recurring_date(due_string: str, current_due: str, today: std.time.Date) -> str {
+    let base = if !current_due.is_empty() {
+        let parsed = std.time.parse_date(current_due) catch {
+            std.Malformed { .. } => today
+        }
+        if parsed > today { parsed } else { today }
+    } else {
+        today
+    }
+
+    let low = std.text.ascii_lower_str(due_string.trim())
+    let raw_parts = low.split(" ")
+    let parts: Vec<str> = []
+    for p in raw_parts {
+        let t = p.trim()
+        if !t.is_empty() {
+            parts.push(t)
+        }
+    }
+
+    if parts.is_empty() {
+        return std.time.format_date(std.time.add_days(base, 1))
+    }
+
+    // Strip leading "every" / "ev"
+    let idx: u64 = if parts[0] == "every" || parts[0] == "ev" { 1u64 } else { 0u64 }
+    if idx >= parts.len() {
+        return std.time.format_date(std.time.add_days(base, 1))
+    }
+
+    let tok = parts[idx].clone()
+
+    // "every day" / "daily"
+    if tok == "day" || tok == "daily" {
+        return std.time.format_date(std.time.add_days(base, 1))
+    }
+    // "every weekday" / "workday"
+    if tok == "weekday" || tok == "workday" {
+        let next = std.time.add_days(base, 1)
+        let w = weekday_index(std.time.weekday(next))
+        if w == 5 {
+            return std.time.format_date(std.time.add_days(next, 2))
+        }
+        if w == 6 {
+            return std.time.format_date(std.time.add_days(next, 1))
+        }
+        return std.time.format_date(next)
+    }
+    // "every week" / "weekly"
+    if tok == "week" || tok == "weekly" {
+        return std.time.format_date(std.time.add_days(base, 7))
+    }
+    // "every month" / "monthly"
+    if tok == "month" || tok == "monthly" {
+        return std.time.format_date(std.time.add_months(base, 1))
+    }
+    // "every year" / "yearly" / "annually"
+    if tok == "year" || tok == "yearly" || tok == "annually" {
+        return std.time.format_date(std.time.add_months(base, 12))
+    }
+    // "every monday" .. "every sun"
+    if parse_weekday_word(tok) is .Some(target_wd) {
+        return std.time.format_date(next_weekday_after(base, target_wd, true))
+    }
+
+    // Two-token forms: "every 3 days", "every 2 weeks", "every 1st Mar", "every Mar 1"
+    if idx + 1u64 < parts.len() {
+        let tok2 = parts[idx + 1u64].clone()
+
+        // "every other day/week/month"
+        if tok == "other" {
+            if tok2 == "day" { return std.time.format_date(std.time.add_days(base, 2)) }
+            if tok2 == "week" { return std.time.format_date(std.time.add_days(base, 14)) }
+            if tok2 == "month" { return std.time.format_date(std.time.add_months(base, 2)) }
+        }
+
+        // "every 1st Mar" / "every 15 mar"
+        let stripped1 = strip_ordinal_suffix(tok)
+        if parse_month_word(tok2) is .Some(m) {
+            let day_num = std.num.parse_u64(stripped1) catch {
+                std.Malformed { .. } | std.Overflow { .. } => 0u64
+            }
+            if day_num >= 1 && day_num <= 31 {
+                if make_clamped_date(base.year, m, day_num.to_u8()) is .Some(cand) {
+                    if cand > base {
+                        return std.time.format_date(cand)
+                    }
+                    if make_clamped_date(base.year + 1i32, m, day_num.to_u8()) is .Some(next_yr) {
+                        return std.time.format_date(next_yr)
+                    }
+                }
+            }
+        }
+
+        // "every Mar 1st"
+        if parse_month_word(tok) is .Some(m) {
+            let stripped2 = strip_ordinal_suffix(tok2)
+            let day_num = std.num.parse_u64(stripped2) catch {
+                std.Malformed { .. } | std.Overflow { .. } => 0u64
+            }
+            if day_num >= 1 && day_num <= 31 {
+                if make_clamped_date(base.year, m, day_num.to_u8()) is .Some(cand) {
+                    if cand > base {
+                        return std.time.format_date(cand)
+                    }
+                    if make_clamped_date(base.year + 1i32, m, day_num.to_u8()) is .Some(next_yr) {
+                        return std.time.format_date(next_yr)
+                    }
+                }
+            }
+        }
+
+        // "every N days/weeks/months/years"
+        let n_val = std.num.parse_u64(stripped1) catch {
+            std.Malformed { .. } | std.Overflow { .. } => 0u64
+        }
+        if n_val >= 1 && n_val <= 3650 {
+            let step = n_val.to_i64()
+            if tok2 == "day" || tok2 == "days" {
+                return std.time.format_date(std.time.add_days(base, step))
+            }
+            if tok2 == "week" || tok2 == "weeks" {
+                return std.time.format_date(std.time.add_days(base, step * 7))
+            }
+            if tok2 == "month" || tok2 == "months" {
+                return std.time.format_date(std.time.add_months(base, step))
+            }
+            if tok2 == "year" || tok2 == "years" {
+                return std.time.format_date(std.time.add_months(base, step * 12))
+            }
+        }
+    }
+
+    // Fallback: advance by 1 day
+    std.time.format_date(std.time.add_days(base, 1))
+}
+
+/// Result of parsing a Todoist-style natural-language Quick-Add string:
+/// e.g. `"Pay rent tomorrow p1 #Finance @bills every month"`
+pub struct ParsedQuickAdd {
+    pub content: str
+    pub priority: Option<i64>
+    pub due_date: Option<str>
+    pub due_string: Option<str>
+    pub is_recurring: bool
+    pub project_name: Option<str>
+    pub labels: Vec<str>
+}
+
+pub fn parse_quick_add(raw: str, today: std.time.Date) -> ParsedQuickAdd {
+    let tokens = raw.trim().split(" ")
+    let kept: Vec<str> = []
+    let priority: Option<i64> = .None
+    let due_date: Option<str> = .None
+    let due_string: Option<str> = .None
+    let is_recurring: bool = false
+    let project_name: Option<str> = .None
+    let labels: Vec<str> = []
+
+    let i: u64 = 0u64
+    while i < tokens.len() {
+        let tok = tokens[i].trim()
+        if tok.is_empty() {
+            i += 1u64
+            continue
+        }
+        let low = std.text.ascii_lower_str(tok)
+
+        // Priority: p1..p4 (Todoist maps p1 -> 4, p2 -> 3, p3 -> 2, p4 -> 1)
+        if low == "p1" {
+            priority = .Some(4)
+            i += 1u64
+            continue
+        }
+        if low == "p2" {
+            priority = .Some(3)
+            i += 1u64
+            continue
+        }
+        if low == "p3" {
+            priority = .Some(2)
+            i += 1u64
+            continue
+        }
+        if low == "p4" {
+            priority = .Some(1)
+            i += 1u64
+            continue
+        }
+
+        // #Project
+        if tok.starts_with("#") && tok.len() > 1 {
+            project_name = .Some(tok[1..tok.len()].clone())
+            i += 1u64
+            continue
+        }
+
+        // @label
+        if tok.starts_with("@") && tok.len() > 1 {
+            labels.push(tok[1..tok.len()].clone())
+            i += 1u64
+            continue
+        }
+
+        // Natural dates: today, tomorrow, tom, next <weekday>
+        if low == "today" || low == "tod" {
+            due_date = .Some(std.time.format_date(today))
+            due_string = .Some("today")
+            i += 1u64
+            continue
+        }
+        if low == "tomorrow" || low == "tom" {
+            due_date = .Some(std.time.format_date(std.time.add_days(today, 1)))
+            due_string = .Some("tomorrow")
+            i += 1u64
+            continue
+        }
+        if low == "next" && i + 1u64 < tokens.len() {
+            let nxt = tokens[i + 1u64].trim()
+            if parse_weekday_word(nxt) is .Some(wd) {
+                due_date = .Some(std.time.format_date(next_weekday_after(today, wd, true)))
+                due_string = .Some("next $nxt")
+                i += 2u64
+                continue
+            }
+            if std.text.ascii_lower_str(nxt) == "week" {
+                due_date = .Some(std.time.format_date(std.time.add_days(today, 7)))
+                due_string = .Some("next week")
+                i += 2u64
+                continue
+            }
+        }
+
+        // Recurrence: "every <unit>" or "every <n> <units>"
+        if (low == "every" || low == "ev") && i + 1u64 < tokens.len() {
+            let nxt1 = tokens[i + 1u64].trim()
+            let low1 = std.text.ascii_lower_str(nxt1)
+            if low1 == "day" || low1 == "weekday" || low1 == "week" || low1 == "month" || low1 == "year" || parse_weekday_word(nxt1) is .Some(_) {
+                let expr = "every $nxt1"
+                let computed = next_recurring_date(expr, "", today)
+                due_date = .Some(computed)
+                due_string = .Some(expr)
+                is_recurring = true
+                i += 2u64
+                continue
+            }
+            if i + 2u64 < tokens.len() {
+                let nxt2 = tokens[i + 2u64].trim()
+                let expr = "every $nxt1 $nxt2"
+                let computed = next_recurring_date(expr, "", today)
+                due_date = .Some(computed)
+                due_string = .Some(expr)
+                is_recurring = true
+                i += 3u64
+                continue
+            }
+        }
+
+        kept.push(tok)
+        i += 1u64
+    }
+
+    let cleaned = std.text.join(kept, " ").trim()
+    let final_content = if cleaned.is_empty() { raw.trim() } else { cleaned }
+    ParsedQuickAdd {
+        content: final_content,
+        priority,
+        due_date,
+        due_string,
+        is_recurring,
+        project_name,
+        labels: move labels,
+    }
+}

@@ -1,0 +1,266 @@
+#!/usr/bin/env python3
+"""Thin CLI for self-hosted Blood Todo server (human & AI agent friendly).
+
+Usage:
+  todo today [--json]
+  todo inbox [--json]
+  todo upcoming [--json]
+  todo list [--view today|inbox|upcoming|open|completed|all] [--project NAME] [--label NAME] [--q TEXT] [--json]
+  todo show <id> [--json]
+  todo add "Buy coffee tomorrow p2 #Personal @errands" [--json]
+  todo done <id> [--json]
+  todo reopen <id> [--json]
+  todo rm <id> [--json]
+  todo edit <id> [--content ...] [--desc ...] [--due YYYY-MM-DD] [--priority 1..4] [--label a,b] [--json]
+  todo reschedule <id> <today|tomorrow|+Nd|YYYY-MM-DD> [--json]
+  todo comment <id> "text" [--json]
+  todo projects [--add NAME] [--json]
+  todo labels [--add NAME] [--json]
+"""
+
+import argparse
+import json
+import os
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import date, timedelta
+
+
+DEFAULT_SERVER = "http://127.0.0.1:8095"
+
+
+def server_url() -> str:
+    return (os.environ.get("TODO_SERVER_URL") or DEFAULT_SERVER).strip().rstrip("/")
+
+
+def api_key() -> str:
+    return (os.environ.get("TODO_API_KEY") or "").strip()
+
+
+def request_json(method: str, path: str, body: dict | None = None):
+    url = server_url() + path
+    headers = {"Cache-Control": "no-cache"}
+    data = None
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+        data = json.dumps(body).encode("utf-8")
+    tok = api_key()
+    if tok:
+        headers["Authorization"] = f"Bearer {tok}"
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            raw = resp.read().decode("utf-8")
+            return json.loads(raw) if raw.strip() else None
+    except urllib.error.HTTPError as e:
+        detail = e.read().decode("utf-8", errors="ignore")
+        print(f"error: HTTP {e.code} {detail}", file=sys.stderr)
+        raise SystemExit(1)
+
+
+def print_tasks(tasks: list, as_json: bool) -> None:
+    if as_json:
+        print(json.dumps(tasks, indent=2))
+        return
+    if not tasks:
+        print("(no tasks)")
+        return
+    for t in tasks:
+        mark = "✓" if t.get("completed") else "○"
+        p = t.get("priority_code") or "P4"
+        due = f" [{t['due_date']}{' ↻' if t.get('is_recurring') else ''}]" if t.get("due_date") else ""
+        lbls = " " + " ".join(f"@{l}" for l in (t.get("labels") or [])) if t.get("labels") else ""
+        print(f"{t['id']:>4}  {mark} {p}  {t['content']}{due}{lbls}")
+
+
+def resolve_project_id(name_or_id: str) -> int:
+    if name_or_id.isdigit():
+        return int(name_or_id)
+    projs = request_json("GET", "/api/projects") or []
+    needle = name_or_id.strip().lower()
+    for p in projs:
+        if p["name"].lower() == needle:
+            return int(p["id"])
+    print(f"error: project not found: {name_or_id}", file=sys.stderr)
+    raise SystemExit(1)
+
+
+def resolve_due_expr(expr: str) -> str:
+    low = expr.strip().lower()
+    today = date.today()
+    if low in ("today", "tod"):
+        return today.isoformat()
+    if low in ("tomorrow", "tom"):
+        return (today + timedelta(days=1)).isoformat()
+    if low.startswith("+") and low.endswith("d") and low[1:-1].isdigit():
+        return (today + timedelta(days=int(low[1:-1]))).isoformat()
+    if low.startswith("+") and low.endswith("w") and low[1:-1].isdigit():
+        return (today + timedelta(days=int(low[1:-1]) * 7)).isoformat()
+    return expr.strip()
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(prog="todo", description="CLI for self-hosted Blood Todo server")
+    p.add_argument("--json", action="store_true", help="Output raw JSON")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    for simple in ("today", "inbox", "upcoming", "completed"):
+        sp = sub.add_parser(simple, help=f"List {simple} tasks")
+        sp.add_argument("--json", action="store_true", dest="sub_json")
+
+    sp_list = sub.add_parser("list", help="List tasks with filters")
+    sp_list.add_argument("--view", default="open", choices=["today", "inbox", "upcoming", "open", "completed", "all"])
+    sp_list.add_argument("--project", default="")
+    sp_list.add_argument("--label", default="")
+    sp_list.add_argument("--q", default="")
+    sp_list.add_argument("--json", action="store_true", dest="sub_json")
+
+    sp_show = sub.add_parser("show", help="Show task details and comments")
+    sp_show.add_argument("id", type=int)
+    sp_show.add_argument("--json", action="store_true", dest="sub_json")
+
+    sp_add = sub.add_parser("add", help="Quick-add a task (supports Todoist NLP)")
+    sp_add.add_argument("content", nargs="+")
+    sp_add.add_argument("--desc", default="")
+    sp_add.add_argument("--project", default="")
+    sp_add.add_argument("--due", default="")
+    sp_add.add_argument("--priority", type=int, choices=[1, 2, 3, 4], default=None)
+    sp_add.add_argument("--no-nlp", action="store_true")
+    sp_add.add_argument("--json", action="store_true", dest="sub_json")
+
+    for name in ("done", "reopen", "rm"):
+        sp = sub.add_parser(name, help=f"{name} a task")
+        sp.add_argument("id", type=int)
+        sp.add_argument("--json", action="store_true", dest="sub_json")
+
+    sp_edit = sub.add_parser("edit", help="Edit task fields")
+    sp_edit.add_argument("id", type=int)
+    sp_edit.add_argument("--content", default=None)
+    sp_edit.add_argument("--desc", default=None)
+    sp_edit.add_argument("--project", default=None)
+    sp_edit.add_argument("--due", default=None)
+    sp_edit.add_argument("--deadline", default=None)
+    sp_edit.add_argument("--priority", type=int, choices=[1, 2, 3, 4], default=None)
+    sp_edit.add_argument("--labels", default=None, help="Comma-separated labels")
+    sp_edit.add_argument("--json", action="store_true", dest="sub_json")
+
+    sp_res = sub.add_parser("reschedule", help="Quick-reschedule a task")
+    sp_res.add_argument("id", type=int)
+    sp_res.add_argument("when", help="today, tomorrow, +3d, +1w, or YYYY-MM-DD")
+    sp_res.add_argument("--json", action="store_true", dest="sub_json")
+
+    sp_com = sub.add_parser("comment", help="Add a comment to a task")
+    sp_com.add_argument("id", type=int)
+    sp_com.add_argument("text", nargs="+")
+    sp_com.add_argument("--json", action="store_true", dest="sub_json")
+
+    sp_proj = sub.add_parser("projects", help="List or create projects")
+    sp_proj.add_argument("--add", default="")
+    sp_proj.add_argument("--color", default="blue")
+    sp_proj.add_argument("--json", action="store_true", dest="sub_json")
+
+    sp_lbl = sub.add_parser("labels", help="List or create labels")
+    sp_lbl.add_argument("--add", default="")
+    sp_lbl.add_argument("--color", default="charcoal")
+    sp_lbl.add_argument("--json", action="store_true", dest="sub_json")
+
+    args = p.parse_args()
+    as_json = bool(args.json or getattr(args, "sub_json", False))
+
+    if args.cmd in ("today", "inbox", "upcoming", "completed"):
+        tasks = request_json("GET", f"/api/tasks?view={args.cmd}") or []
+        print_tasks(tasks, as_json)
+    elif args.cmd == "list":
+        params = {"view": args.view}
+        if args.project:
+            params["project_id"] = str(resolve_project_id(args.project))
+        if args.label:
+            params["label"] = args.label
+        if args.q:
+            params["q"] = args.q
+        qs = urllib.parse.urlencode(params)
+        tasks = request_json("GET", f"/api/tasks?{qs}") or []
+        print_tasks(tasks, as_json)
+    elif args.cmd == "show":
+        task = request_json("GET", f"/api/tasks/{args.id}")
+        comments = request_json("GET", f"/api/tasks/{args.id}/comments") or []
+        if as_json:
+            print(json.dumps({"task": task, "comments": comments}, indent=2))
+        else:
+            print_tasks([task], False)
+            if task.get("description"):
+                print(f"  desc: {task['description']}")
+            for c in comments:
+                print(f"  note: {c['content']}")
+    elif args.cmd == "add":
+        payload = {"content": " ".join(args.content), "description": args.desc, "quick_add": not args.no_nlp}
+        if args.project:
+            payload["project_id"] = resolve_project_id(args.project)
+        if args.due:
+            payload["due_date"] = resolve_due_expr(args.due)
+        if args.priority is not None:
+            payload["priority"] = args.priority
+        created = request_json("POST", "/api/tasks", payload)
+        print_tasks([created], as_json)
+    elif args.cmd == "done":
+        t = request_json("POST", f"/api/tasks/{args.id}/complete", {})
+        print_tasks([t], as_json)
+    elif args.cmd == "reopen":
+        t = request_json("POST", f"/api/tasks/{args.id}/reopen", {})
+        print_tasks([t], as_json)
+    elif args.cmd == "rm":
+        request_json("DELETE", f"/api/tasks/{args.id}")
+        print(json.dumps({"deleted": True, "id": args.id}) if as_json else f"Deleted task {args.id}")
+    elif args.cmd == "edit":
+        patch = {}
+        if args.content is not None:
+            patch["content"] = args.content
+        if args.desc is not None:
+            patch["description"] = args.desc
+        if args.project is not None:
+            patch["project_id"] = resolve_project_id(args.project)
+        if args.due is not None:
+            patch["due_date"] = "" if args.due == "" else resolve_due_expr(args.due)
+        if args.deadline is not None:
+            patch["deadline"] = args.deadline
+        if args.priority is not None:
+            patch["priority"] = args.priority
+        if args.labels is not None:
+            patch["labels"] = [x.strip() for x in args.labels.split(",") if x.strip()]
+        t = request_json("PATCH", f"/api/tasks/{args.id}", patch)
+        print_tasks([t], as_json)
+    elif args.cmd == "reschedule":
+        t = request_json("PATCH", f"/api/tasks/{args.id}", {"due_date": resolve_due_expr(args.when)})
+        print_tasks([t], as_json)
+    elif args.cmd == "comment":
+        c = request_json("POST", f"/api/tasks/{args.id}/comments", {"content": " ".join(args.text)})
+        print(json.dumps(c, indent=2) if as_json else f"Comment #{c['id']} added to task {args.id}")
+    elif args.cmd == "projects":
+        if args.add:
+            pr = request_json("POST", "/api/projects", {"name": args.add, "color": args.color})
+            print(json.dumps(pr, indent=2) if as_json else f"Created project #{pr['id']} {pr['name']}")
+        else:
+            projs = request_json("GET", "/api/projects") or []
+            if as_json:
+                print(json.dumps(projs, indent=2))
+            else:
+                for pr in projs:
+                    print(f"{pr['id']:>4}  {pr['name']} ({pr.get('open_count', 0)} open)")
+    elif args.cmd == "labels":
+        if args.add:
+            lb = request_json("POST", "/api/labels", {"name": args.add, "color": args.color})
+            print(json.dumps(lb, indent=2) if as_json else f"Created label #{lb['id']} @{lb['name']}")
+        else:
+            lbls = request_json("GET", "/api/labels") or []
+            if as_json:
+                print(json.dumps(lbls, indent=2))
+            else:
+                for lb in lbls:
+                    print(f"{lb['id']:>4}  @{lb['name']} ({lb.get('color', 'charcoal')})")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

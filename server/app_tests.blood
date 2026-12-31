@@ -1,0 +1,234 @@
+namespace todo
+
+test "priority refinement and codes" {
+    assert Priority.check(0u8) is .None
+    assert Priority.check(5u8) is .None
+    let .Some(p4) = Priority.check(4u8) else { assert false; return }
+    let .Some(p1) = Priority.check(1u8) else { assert false; return }
+    assert priority_code(p4) == "P1"
+    assert priority_code(p1) == "P4"
+}
+
+test "recurrence advances daily, weekly, monthly, and specific annual dates" {
+    let today = std.time.parse_date("2026-12-30")?
+    assert next_recurring_date("every day", "2026-12-30", today) == "2026-12-31"
+    assert next_recurring_date("every 3 days", "2026-12-30", today) == "2027-01-02"
+    assert next_recurring_date("every week", "2026-12-30", today) == "2027-01-06"
+    assert next_recurring_date("every 1st Mar", "2026-03-01", today) == "2027-03-01"
+    assert next_recurring_date("every month", "2026-12-30", today) == "2027-01-30"
+}
+
+test "quick add parses natural language tokens" {
+    let today = std.time.parse_date("2026-12-30")?
+    let p = parse_quick_add("Pay rent tomorrow p1 #Finance @bills", today)
+    assert p.content == "Pay rent"
+    assert p.priority == .Some(4)
+    assert p.due_date == .Some("2026-12-31")
+    assert p.project_name == .Some("Finance")
+    assert p.labels.len() == 1 && p.labels[0] == "bills"
+
+    let r = parse_quick_add("Renew license every 1st Mar p2", today)
+    assert r.content == "Renew license"
+    assert r.priority == .Some(3)
+    assert r.is_recurring
+    assert r.due_date == .Some("2027-03-01")
+}
+
+test "full todo api lifecycle, recurrence, import, and sse broadcast" {
+    provide {
+        std.sys.Clock.Fixed,
+        std.sys.Random.Fixed,
+        std.sys.MemFs,
+        sql.sqlite.Memory,
+        http.SseHub.Memory(http.SseHubConfig {}),
+        ApiAuth.Open,
+        TodoStore.Sqlite,
+        TodoExchange("", "", "", "", ""),
+    } {
+        TodoStore.init()?
+        let server = http.TestServer.new()?
+        let sub = http.ConnId { slot: 1u32, gen: 1u32 }
+        assert http.SseHub.subscribe(sub, SYNC_TOPIC)
+
+        // Create project
+        let pr = server.post_json("/api/projects", CreateProjectInput { name: "Work", color: "blue" })
+        assert pr.status == 201u16
+        let proj = pr.json<ProjectView>()?
+        assert proj.name == "Work"
+
+        // Quick-add task into Work with priority & label
+        let tr = server.post_json(
+            "/api/tasks",
+            CreateTaskInput { content: "Ship Android APK tomorrow p1 #Work @mobile", quick_add: true },
+        )
+        assert tr.status == 201u16
+        let task = tr.json<TaskView>()?
+        assert task.content == "Ship Android APK"
+        assert task.project_id == proj.id
+        assert task.priority == 4 && task.priority_code == "P1"
+        assert task.labels.len() == 1 && task.labels[0] == "mobile"
+
+        // Complete non-recurring task -> completed = true, then reopen
+        let done_res = server.call(http.TestReq.post("/api/tasks/${task.id}/complete"))
+        assert done_res.status == 200u16
+        assert done_res.json<TaskView>()?.completed
+        let reopen_res = server.call(http.TestReq.post("/api/tasks/${task.id}/reopen"))
+        assert reopen_res.status == 200u16
+        assert !reopen_res.json<TaskView>()?.completed
+
+        // Recurring task stays open and advances due_date on complete
+        let rec_res = server.post_json(
+            "/api/tasks",
+            CreateTaskInput {
+                content: "Annual review",
+                due_date: .Some("2026-03-01"),
+                due_string: .Some("every 1st Mar"),
+                is_recurring: .Some(true),
+            },
+        )
+        assert rec_res.status == 201u16
+        let rec_task = rec_res.json<TaskView>()?
+        let rec_comp = server.call(http.TestReq.post("/api/tasks/${rec_task.id}/complete"))
+        let rec_after = rec_comp.json<TaskView>()?
+        assert !rec_after.completed
+        assert rec_after.due_date != "2026-03-01"
+
+        // Idempotent Todoist import
+        let imp_payload = TodoistImportPayload {
+            projects: [
+                ImportProject { external_id: "p_inbox", name: "Inbox", is_inbox: true },
+                ImportProject { external_id: "p_home", name: "Home", color: "green" },
+            ],
+            labels: [ImportLabel { external_id: "l_1", name: "errands" }],
+            tasks: [
+                ImportTask {
+                    external_id: "t_1",
+                    project_external_id: "p_home",
+                    content: "Buy coffee",
+                    priority: 3,
+                    due_date: "2026-12-31",
+                    labels: ["errands"],
+                },
+            ],
+        }
+        let i1 = server.post_json("/api/import/todoist", imp_payload.clone())
+        assert i1.status == 200u16
+        let i2 = server.post_json("/api/import/todoist", imp_payload)
+        assert i2.status == 200u16
+
+        // Sync snapshot should have no duplicate imported tasks
+        let snap = server.get("/api/sync").json<SyncSnapshot>()?
+        let coffee_count: u64 = 0u64
+        for t in snap.tasks {
+            if t.content == "Buy coffee" {
+                coffee_count += 1u64
+            }
+        }
+        assert coffee_count == 1u64
+
+        // Rename label and verify task_labels updates atomically
+        let lbl_res = server.post_json("/api/labels", CreateLabelInput { name: "focus", color: "grape" })
+        assert lbl_res.status == 201u16
+        let lbl = lbl_res.json<Label>()?
+        let _ = server.call(
+            http.TestReq.patch("/api/tasks/${task.id}").body_json("{\"labels\":[\"focus\"]}"),
+        )
+        let renamed_res = server.call(
+            http.TestReq.patch("/api/labels/${lbl.id}").body_json("{\"name\":\"deepwork\",\"color\":\"blue\"}"),
+        )
+        assert renamed_res.status == 200u16
+        let renamed_lbl = renamed_res.json<Label>()?
+        assert renamed_lbl.name == "deepwork" && renamed_lbl.color == "blue"
+        let task_after = server.get("/api/tasks/${task.id}").json<TaskView>()?
+        assert task_after.labels.len() == 1 && task_after.labels[0] == "deepwork"
+
+        assert http.SseHub.drain_pending().len() > 0u64
+    }
+}
+
+test "mcp endpoint and scoped agent tokens enforce permissions" {
+    provide {
+        std.sys.Clock.Fixed,
+        std.sys.Random.Fixed,
+        std.sys.MemFs,
+        sql.sqlite.Memory,
+        http.SseHub.Memory(http.SseHubConfig {}),
+        ApiAuth.Tokens("full-secret", "agent-secret", "ro-secret"),
+        TodoStore.Sqlite,
+        TodoExchange("", "", "", "", ""),
+    } {
+        TodoStore.init()?
+        let server = http.TestServer.new()?
+
+        // Unauthenticated MCP call rejected with 401
+        let unauth = server.call(
+            http.TestReq.post("/mcp").body_json("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}"),
+        )
+        assert unauth.status == 401u16
+
+        // Initialize + tools/list succeed with agent token
+        let init_res = server.call(
+            http.TestReq.post("/mcp")
+                .bearer("agent-secret")
+                .body_json("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}"),
+        )
+        assert init_res.status == 200u16
+        assert init_res.body_text()?.contains("2025-03-26")
+
+        let list_tools = server.call(
+            http.TestReq.post("/mcp")
+                .bearer("agent-secret")
+                .body_json("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}"),
+        )
+        assert list_tools.status == 200u16
+        assert list_tools.body_text()?.contains("todo_add")
+
+        // Agent token can create a task via MCP
+        let add_res = server.call(
+            http.TestReq.post("/mcp")
+                .bearer("agent-secret")
+                .body_json("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"todo_add\",\"arguments\":{\"content\":\"Agent added task p1\"}}}"),
+        )
+        assert add_res.status == 200u16
+        let add_body = add_res.body_text()?
+        assert add_body.contains("Agent added task") && add_body.contains("\"isError\":false")
+
+        // Agent token is REFUSED todo_delete via MCP and DELETE via REST
+        let del_mcp = server.call(
+            http.TestReq.post("/mcp")
+                .bearer("agent-secret")
+                .body_json("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"todo_delete\",\"arguments\":{\"id\":1}}}"),
+        )
+        assert del_mcp.status == 200u16
+        assert del_mcp.body_text()?.contains("\"isError\":true")
+
+        let del_rest = server.call(http.TestReq.delete("/api/tasks/1").bearer("agent-secret"))
+        assert del_rest.status == 403u16
+
+        // Read-only token can list via MCP but cannot add
+        let ro_list = server.call(
+            http.TestReq.post("/mcp")
+                .bearer("ro-secret")
+                .body_json("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"todo_list\",\"arguments\":{\"view\":\"open\"}}}"),
+        )
+        assert ro_list.status == 200u16
+        assert ro_list.body_text()?.contains("Agent added task")
+
+        let ro_add = server.call(
+            http.TestReq.post("/mcp")
+                .bearer("ro-secret")
+                .body_json("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"todo_add\",\"arguments\":{\"content\":\"Blocked\"}}}"),
+        )
+        assert ro_add.status == 200u16
+        assert ro_add.body_text()?.contains("\"isError\":true")
+
+        // Full token can delete via MCP
+        let full_del = server.call(
+            http.TestReq.post("/mcp")
+                .bearer("full-secret")
+                .body_json("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"todo_delete\",\"arguments\":{\"id\":1}}}"),
+        )
+        assert full_del.status == 200u16
+        assert full_del.body_text()?.contains("\"isError\":false")
+    }
+}

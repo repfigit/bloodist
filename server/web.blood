@@ -1,0 +1,628 @@
+namespace todo
+
+pub const SYNC_TOPIC: str = "todo_sync"
+
+priv const ROUTE_INDEX: u32 = 1u32
+priv const ROUTE_HEALTH: u32 = 2u32
+priv const ROUTE_SYNC: u32 = 3u32
+priv const ROUTE_EVENTS: u32 = 4u32
+priv const ROUTE_PROJECTS_LIST: u32 = 5u32
+priv const ROUTE_PROJECTS_CREATE: u32 = 6u32
+priv const ROUTE_PROJECTS_UPDATE: u32 = 7u32
+priv const ROUTE_PROJECTS_DELETE: u32 = 8u32
+priv const ROUTE_SECTIONS_LIST: u32 = 9u32
+priv const ROUTE_SECTIONS_CREATE: u32 = 10u32
+priv const ROUTE_SECTIONS_DELETE: u32 = 11u32
+priv const ROUTE_LABELS_LIST: u32 = 12u32
+priv const ROUTE_LABELS_CREATE: u32 = 13u32
+priv const ROUTE_LABELS_UPDATE: u32 = 31u32
+priv const ROUTE_LABELS_DELETE: u32 = 14u32
+priv const ROUTE_TASKS_LIST: u32 = 15u32
+priv const ROUTE_TASKS_CREATE: u32 = 16u32
+priv const ROUTE_TASKS_REORDER: u32 = 17u32
+priv const ROUTE_TASKS_GET: u32 = 18u32
+priv const ROUTE_TASKS_UPDATE: u32 = 19u32
+priv const ROUTE_TASKS_DELETE: u32 = 20u32
+priv const ROUTE_TASKS_COMPLETE: u32 = 21u32
+priv const ROUTE_TASKS_REOPEN: u32 = 22u32
+priv const ROUTE_COMMENTS_LIST: u32 = 23u32
+priv const ROUTE_COMMENTS_CREATE: u32 = 24u32
+priv const ROUTE_COMMENTS_DELETE: u32 = 25u32
+priv const ROUTE_IMPORT_TODOIST: u32 = 26u32
+priv const ROUTE_FAVICON_SVG: u32 = 27u32
+priv const ROUTE_FAVICON_ICO: u32 = 28u32
+priv const ROUTE_DOWNLOAD_APK: u32 = 29u32
+priv const ROUTE_APP_VERSION: u32 = 30u32
+priv const ROUTE_LINUX_INSTALL: u32 = 32u32
+priv const ROUTE_LINUX_SCRIPT: u32 = 33u32
+priv const ROUTE_LINUX_ICON: u32 = 34u32
+priv const ROUTE_MACOS_INSTALL: u32 = 35u32
+priv const ROUTE_MACOS_ZIP: u32 = 36u32
+priv const ROUTE_MCP: u32 = 37u32
+priv const ROUTE_CLI_TODO: u32 = 38u32
+
+priv const ANDROID_VERSION_CODE: i64 = 7
+priv const ANDROID_VERSION_NAME: str = "0.2.5"
+priv const LINUX_VERSION_NAME: str = "0.2.7"
+priv const MACOS_VERSION_NAME: str = "0.2.5"
+
+pub service ApiAuth {
+    fn required_token() -> str
+    fn agent_token() -> str
+    fn readonly_token() -> str
+}
+
+pub layer ApiAuth.Open: ApiAuth {
+    fn required_token() -> str { "" }
+    fn agent_token() -> str { "" }
+    fn readonly_token() -> str { "" }
+}
+
+pub layer ApiAuth.Tokens(full_token: str, agent_token: str, readonly_token: str): ApiAuth {
+    fn required_token() -> str { full_token.clone() }
+    fn agent_token() -> str { agent_token.clone() }
+    fn readonly_token() -> str { readonly_token.clone() }
+}
+
+priv fn app_error_response(err: AppError) -> http.Response {
+    match err {
+        .InvalidInput { message } => http.Response.error_json(400u16, "invalid_input", message)
+        .NotFound { entity, id } => http.Response.error_json(404u16, "not_found", "$entity $id not found")
+        .Unauthorized => http.Response.error_json(401u16, "unauthorized", "missing or invalid bearer token")
+        .Storage { message } => http.Response.error_json(500u16, "storage_error", message)
+    }
+}
+
+priv fn broadcast_sync(kind: str, id: i64) needs { http.SseHub } {
+    let payload = "{\"kind\":\"$kind\",\"id\":$id}"
+    let _ = http.SseHub.publish(
+        SYNC_TOPIC,
+        http.SseFrame { event: "sync", id: "", data: payload },
+    )
+}
+
+priv fn query_param(req: http.Request, key: str) -> str {
+    let q = std.text.from_utf8_slice(req.query()) ?? ""
+    if q.is_empty() {
+        return ""
+    }
+    let prefix = "$key="
+    for part in q.split("&") {
+        if part.starts_with(prefix) {
+            return part[prefix.len()..part.len()].clone()
+        }
+    }
+    ""
+}
+
+priv fn check_auth(req: http.Request) -> AuthScope needs { ApiAuth } fails { AppError } {
+    let full = ApiAuth.required_token()
+    let agent = ApiAuth.agent_token()
+    let ro = ApiAuth.readonly_token()
+    let supplied = match req.bearer() {
+        .Some(tok) => tok
+        .None => query_param(req, "token")
+    }
+    if !supplied.is_empty() {
+        if !full.is_empty() && supplied == full {
+            return .Full
+        }
+        if !agent.is_empty() && supplied == agent {
+            return .Agent
+        }
+        if !ro.is_empty() && supplied == ro {
+            return .ReadOnly
+        }
+        if !full.is_empty() || !agent.is_empty() || !ro.is_empty() {
+            fail .Unauthorized
+        }
+    }
+    if full.is_empty() && agent.is_empty() && ro.is_empty() {
+        return .Full
+    }
+    fail .Unauthorized
+}
+
+priv fn rest_scope_allowed(scope: AuthScope, method: http.Method) -> bool {
+    match scope {
+        .Full => true
+        .Agent => !(method is .Delete)
+        .ReadOnly => method is .Get || method is .Head
+    }
+}
+
+priv fn parse_id_param(req: http.Request) -> i64 fails { AppError } {
+    let .Some(raw) = req.param(0u64) else {
+        fail .InvalidInput { message: "missing id parameter" }
+    }
+    let id = std.num.parse_i64(raw) catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail .InvalidInput { message: "invalid id: $raw" }
+    }
+    if id <= 0 {
+        fail .InvalidInput { message: "id must be positive" }
+    }
+    id
+}
+
+priv fn parse_optional_i64(raw: str) -> Option<i64> {
+    if raw.is_empty() {
+        return .None
+    }
+    let v = std.num.parse_i64(raw) catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None
+    }
+    .Some(v)
+}
+
+priv fn handle_api(req: http.Request) -> http.Response needs { TodoStore, http.SseHub, ApiAuth } {
+    let scope = try {
+        check_auth(req)?
+    } catch {
+        e => return app_error_response(e)
+    }
+    if !rest_scope_allowed(scope, req.method()) {
+        return http.Response.error_json(403u16, "forbidden", "token scope does not allow this operation")
+    }
+
+    match req.route_id() {
+        ROUTE_SYNC => {
+            try {
+                let snap = TodoStore.snapshot()?
+                http.Response.json<SyncSnapshot>(200u16, snap)
+                    .with_header("Cache-Control", "no-store")
+            } catch {
+                e => app_error_response(e)
+            }
+        }
+        ROUTE_PROJECTS_LIST => {
+            try {
+                http.Response.json<Vec<ProjectView>>(200u16, TodoStore.list_projects()?)
+            } catch {
+                e => app_error_response(e)
+            }
+        }
+        ROUTE_PROJECTS_CREATE => {
+            let input = try { req.json<CreateProjectInput>()? } catch {
+                http.Answered { answer } => return move answer
+            }
+            try {
+                let p = TodoStore.create_project(input)?
+                broadcast_sync("project_created", p.id)
+                http.Response.json<ProjectView>(201u16, p)
+            } catch {
+                e => app_error_response(e)
+            }
+        }
+        ROUTE_PROJECTS_UPDATE => {
+            let input = try { req.json<UpdateProjectInput>()? } catch {
+                http.Answered { answer } => return move answer
+            }
+            try {
+                let id = parse_id_param(req)?
+                let p = TodoStore.update_project(id, input)?
+                broadcast_sync("project_updated", p.id)
+                http.Response.json<ProjectView>(200u16, p)
+            } catch {
+                e => app_error_response(e)
+            }
+        }
+        ROUTE_PROJECTS_DELETE => {
+            try {
+                let id = parse_id_param(req)?
+                TodoStore.delete_project(id)?
+                broadcast_sync("project_deleted", id)
+                http.Response.no_content()
+            } catch {
+                e => app_error_response(e)
+            }
+        }
+        ROUTE_SECTIONS_LIST => {
+            let pid = parse_optional_i64(query_param(req, "project_id"))
+            try {
+                http.Response.json<Vec<Section>>(200u16, TodoStore.list_sections(pid)?)
+            } catch {
+                e => app_error_response(e)
+            }
+        }
+        ROUTE_SECTIONS_CREATE => {
+            let input = try { req.json<CreateSectionInput>()? } catch {
+                http.Answered { answer } => return move answer
+            }
+            try {
+                let s = TodoStore.create_section(input)?
+                broadcast_sync("section_created", s.id)
+                http.Response.json<Section>(201u16, s)
+            } catch {
+                e => app_error_response(e)
+            }
+        }
+        ROUTE_SECTIONS_DELETE => {
+            try {
+                let id = parse_id_param(req)?
+                TodoStore.delete_section(id)?
+                broadcast_sync("section_deleted", id)
+                http.Response.no_content()
+            } catch {
+                e => app_error_response(e)
+            }
+        }
+        ROUTE_LABELS_LIST => {
+            try {
+                http.Response.json<Vec<Label>>(200u16, TodoStore.list_labels()?)
+            } catch {
+                e => app_error_response(e)
+            }
+        }
+        ROUTE_LABELS_CREATE => {
+            let input = try { req.json<CreateLabelInput>()? } catch {
+                http.Answered { answer } => return move answer
+            }
+            try {
+                let l = TodoStore.create_label(input)?
+                broadcast_sync("label_created", l.id)
+                http.Response.json<Label>(201u16, l)
+            } catch {
+                e => app_error_response(e)
+            }
+        }
+        ROUTE_LABELS_UPDATE => {
+            let input = try { req.json<UpdateLabelInput>()? } catch {
+                http.Answered { answer } => return move answer
+            }
+            try {
+                let id = parse_id_param(req)?
+                let l = TodoStore.update_label(id, input)?
+                broadcast_sync("label_updated", l.id)
+                http.Response.json<Label>(200u16, l)
+            } catch {
+                e => app_error_response(e)
+            }
+        }
+        ROUTE_LABELS_DELETE => {
+            try {
+                let id = parse_id_param(req)?
+                TodoStore.delete_label(id)?
+                broadcast_sync("label_deleted", id)
+                http.Response.no_content()
+            } catch {
+                e => app_error_response(e)
+            }
+        }
+        ROUTE_TASKS_LIST => {
+            let view = query_param(req, "view")
+            let pid = parse_optional_i64(query_param(req, "project_id"))
+            let label = query_param(req, "label")
+            let q = query_param(req, "q")
+            try {
+                http.Response.json<Vec<TaskView>>(200u16, TodoStore.list_tasks(view, pid, label, q)?)
+            } catch {
+                e => app_error_response(e)
+            }
+        }
+        ROUTE_TASKS_CREATE => {
+            let input = try { req.json<CreateTaskInput>()? } catch {
+                http.Answered { answer } => return move answer
+            }
+            try {
+                let t = TodoStore.create_task(input)?
+                broadcast_sync("task_created", t.id)
+                http.Response.json<TaskView>(201u16, t)
+            } catch {
+                e => app_error_response(e)
+            }
+        }
+        ROUTE_TASKS_REORDER => {
+            let input = try { req.json<ReorderInput>()? } catch {
+                http.Answered { answer } => return move answer
+            }
+            try {
+                TodoStore.reorder_tasks(input.ids.view_of())?
+                broadcast_sync("tasks_reordered", 0)
+                http.Response.no_content()
+            } catch {
+                e => app_error_response(e)
+            }
+        }
+        ROUTE_TASKS_GET => {
+            try {
+                let id = parse_id_param(req)?
+                http.Response.json<TaskView>(200u16, TodoStore.get_task(id)?)
+            } catch {
+                e => app_error_response(e)
+            }
+        }
+        ROUTE_TASKS_UPDATE => {
+            let input = try { req.json<UpdateTaskInput>()? } catch {
+                http.Answered { answer } => return move answer
+            }
+            try {
+                let id = parse_id_param(req)?
+                let t = TodoStore.update_task(id, input)?
+                broadcast_sync("task_updated", t.id)
+                http.Response.json<TaskView>(200u16, t)
+            } catch {
+                e => app_error_response(e)
+            }
+        }
+        ROUTE_TASKS_DELETE => {
+            try {
+                let id = parse_id_param(req)?
+                TodoStore.delete_task(id)?
+                broadcast_sync("task_deleted", id)
+                http.Response.no_content()
+            } catch {
+                e => app_error_response(e)
+            }
+        }
+        ROUTE_TASKS_COMPLETE => {
+            try {
+                let id = parse_id_param(req)?
+                let t = TodoStore.complete_task(id)?
+                broadcast_sync("task_completed", t.id)
+                http.Response.json<TaskView>(200u16, t)
+            } catch {
+                e => app_error_response(e)
+            }
+        }
+        ROUTE_TASKS_REOPEN => {
+            try {
+                let id = parse_id_param(req)?
+                let t = TodoStore.reopen_task(id)?
+                broadcast_sync("task_reopened", t.id)
+                http.Response.json<TaskView>(200u16, t)
+            } catch {
+                e => app_error_response(e)
+            }
+        }
+        ROUTE_COMMENTS_LIST => {
+            try {
+                let id = parse_id_param(req)?
+                http.Response.json<Vec<Comment>>(200u16, TodoStore.list_comments(id)?)
+            } catch {
+                e => app_error_response(e)
+            }
+        }
+        ROUTE_COMMENTS_CREATE => {
+            let input = try { req.json<CreateCommentInput>()? } catch {
+                http.Answered { answer } => return move answer
+            }
+            try {
+                let id = parse_id_param(req)?
+                let c = TodoStore.create_comment(id, input.content)?
+                broadcast_sync("comment_created", id)
+                http.Response.json<Comment>(201u16, c)
+            } catch {
+                e => app_error_response(e)
+            }
+        }
+        ROUTE_COMMENTS_DELETE => {
+            try {
+                let id = parse_id_param(req)?
+                TodoStore.delete_comment(id)?
+                broadcast_sync("comment_deleted", id)
+                http.Response.no_content()
+            } catch {
+                e => app_error_response(e)
+            }
+        }
+        ROUTE_IMPORT_TODOIST => {
+            let payload = try { req.json<TodoistImportPayload>()? } catch {
+                http.Answered { answer } => return move answer
+            }
+            try {
+                let summary = TodoStore.import_todoist(payload)?
+                broadcast_sync("imported", summary.tasks_imported)
+                http.Response.json<ImportSummary>(200u16, summary)
+            } catch {
+                e => app_error_response(e)
+            }
+        }
+        _ => http.Response.error_json(404u16, "not_found", "route not found")
+    }
+}
+
+priv fn handle_download_file(path: str, content_type: str, disposition: str) -> http.Response needs { std.sys.Fs } {
+    if path.is_empty() {
+        return http.Response.error_json(404u16, "not_found", "file not configured")
+    }
+    try {
+        let bytes = std.sys.Fs.read(path)?
+        let resp = http.Response.bytes(200u16, move bytes)
+            .with_content_type(content_type)
+            .with_header("Cache-Control", "no-cache")
+        if !disposition.is_empty() {
+            resp.with_header("Content-Disposition", disposition)
+        } else {
+            resp
+        }
+    } catch {
+        std.sys.IoError { .. } => http.Response.error_json(404u16, "not_found", "file not found")
+    }
+}
+
+priv fn handle_download_text_with_url(path: str, content_type: str, public_url: str) -> http.Response needs { std.sys.Fs } {
+    if path.is_empty() {
+        return http.Response.error_json(404u16, "not_found", "file not configured")
+    }
+    try {
+        let text = std.sys.Fs.read_text(path)?
+        let rendered = if public_url.is_empty() {
+            text
+        } else {
+            text.replace("http://127.0.0.1:8095", public_url)
+        }
+        http.Response.text(200u16, move rendered)
+            .with_content_type(content_type)
+            .with_header("Cache-Control", "no-cache")
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => http.Response.error_json(404u16, "not_found", "file not found")
+    }
+}
+
+pub layer TodoExchange(apk_path: str, linux_dir: str, apple_dir: str, cli_path: str, public_url: str): http.Exchange needs { TodoStore, http.SseHub, ApiAuth, std.sys.Fs, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", ROUTE_INDEX)?
+        b.add(.Get, "/favicon.svg", ROUTE_FAVICON_SVG)?
+        b.add(.Get, "/favicon.ico", ROUTE_FAVICON_ICO)?
+        b.add(.Get, "/download/todo-app.apk", ROUTE_DOWNLOAD_APK)?
+        b.add(.Get, "/download/linux/install.sh", ROUTE_LINUX_INSTALL)?
+        b.add(.Get, "/download/linux/todo_gtk.py", ROUTE_LINUX_SCRIPT)?
+        b.add(.Get, "/download/linux/todo-app.png", ROUTE_LINUX_ICON)?
+        b.add(.Get, "/download/macos/install.sh", ROUTE_MACOS_INSTALL)?
+        b.add(.Get, "/download/macos/Todo.zip", ROUTE_MACOS_ZIP)?
+        b.add(.Get, "/download/cli/todo", ROUTE_CLI_TODO)?
+        b.add(.Post, "/mcp", ROUTE_MCP)?
+        b.add(.Get, "/api/app-version", ROUTE_APP_VERSION)?
+        b.add(.Get, "/health", ROUTE_HEALTH)?
+        b.add(.Get, "/api/sync", ROUTE_SYNC)?
+        b.add(.Get, "/api/events", ROUTE_EVENTS)?
+        b.add(.Get, "/api/projects", ROUTE_PROJECTS_LIST)?
+        b.add(.Post, "/api/projects", ROUTE_PROJECTS_CREATE)?
+        b.add(.Patch, "/api/projects/{id}", ROUTE_PROJECTS_UPDATE)?
+        b.add(.Delete, "/api/projects/{id}", ROUTE_PROJECTS_DELETE)?
+        b.add(.Get, "/api/sections", ROUTE_SECTIONS_LIST)?
+        b.add(.Post, "/api/sections", ROUTE_SECTIONS_CREATE)?
+        b.add(.Delete, "/api/sections/{id}", ROUTE_SECTIONS_DELETE)?
+        b.add(.Get, "/api/labels", ROUTE_LABELS_LIST)?
+        b.add(.Post, "/api/labels", ROUTE_LABELS_CREATE)?
+        b.add(.Patch, "/api/labels/{id}", ROUTE_LABELS_UPDATE)?
+        b.add(.Delete, "/api/labels/{id}", ROUTE_LABELS_DELETE)?
+        b.add(.Get, "/api/tasks", ROUTE_TASKS_LIST)?
+        b.add(.Post, "/api/tasks", ROUTE_TASKS_CREATE)?
+        b.add(.Post, "/api/tasks/reorder", ROUTE_TASKS_REORDER)?
+        b.add(.Get, "/api/tasks/{id}", ROUTE_TASKS_GET)?
+        b.add(.Patch, "/api/tasks/{id}", ROUTE_TASKS_UPDATE)?
+        b.add(.Delete, "/api/tasks/{id}", ROUTE_TASKS_DELETE)?
+        b.add(.Post, "/api/tasks/{id}/complete", ROUTE_TASKS_COMPLETE)?
+        b.add(.Post, "/api/tasks/{id}/reopen", ROUTE_TASKS_REOPEN)?
+        b.add(.Get, "/api/tasks/{id}/comments", ROUTE_COMMENTS_LIST)?
+        b.add(.Post, "/api/tasks/{id}/comments", ROUTE_COMMENTS_CREATE)?
+        b.add(.Delete, "/api/comments/{id}", ROUTE_COMMENTS_DELETE)?
+        b.add(.Post, "/api/import/todoist", ROUTE_IMPORT_TODOIST)?
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if req.match_status == 405u16 {
+            return .Reply(http.Response.wrong_method_json(req.allow))
+        }
+        if req.match_status == 404u16 {
+            return .Reply(http.Response.error_json(404u16, "not_found", "route not found"))
+        }
+        if req.route_id() == ROUTE_INDEX {
+            return .Reply(
+                http.Response.text(200u16, index_html()).with_content_type("text/html; charset=utf-8"),
+            )
+        }
+        if req.route_id() == ROUTE_FAVICON_SVG || req.route_id() == ROUTE_FAVICON_ICO {
+            return .Reply(
+                http.Response.text(200u16, favicon_svg())
+                    .with_content_type("image/svg+xml")
+                    .with_header("Cache-Control", "public, max-age=86400"),
+            )
+        }
+        if req.route_id() == ROUTE_DOWNLOAD_APK {
+            return .Reply(
+                handle_download_file(
+                    apk_path,
+                    "application/vnd.android.package-archive",
+                    "attachment; filename=\"todo-app.apk\"",
+                ),
+            )
+        }
+        if req.route_id() == ROUTE_LINUX_INSTALL {
+            let p = if linux_dir.is_empty() { "" } else { "$linux_dir/install.sh" }
+            return .Reply(handle_download_text_with_url(p, "text/x-shellscript; charset=utf-8", public_url))
+        }
+        if req.route_id() == ROUTE_LINUX_SCRIPT {
+            let p = if linux_dir.is_empty() { "" } else { "$linux_dir/todo_gtk.py" }
+            return .Reply(handle_download_text_with_url(p, "text/x-python; charset=utf-8", public_url))
+        }
+        if req.route_id() == ROUTE_LINUX_ICON {
+            let p = if linux_dir.is_empty() { "" } else { "$linux_dir/todo-app.png" }
+            return .Reply(handle_download_file(p, "image/png", ""))
+        }
+        if req.route_id() == ROUTE_MACOS_INSTALL {
+            let p = if apple_dir.is_empty() { "" } else { "$apple_dir/install-macos.sh" }
+            return .Reply(handle_download_text_with_url(p, "text/x-shellscript; charset=utf-8", public_url))
+        }
+        if req.route_id() == ROUTE_MACOS_ZIP {
+            let p = if apple_dir.is_empty() { "" } else { "$apple_dir/dist/Todo-macos.zip" }
+            return .Reply(
+                handle_download_file(
+                    p,
+                    "application/zip",
+                    "attachment; filename=\"Todo-macos.zip\"",
+                ),
+            )
+        }
+        if req.route_id() == ROUTE_CLI_TODO {
+            return .Reply(handle_download_text_with_url(cli_path, "text/x-python; charset=utf-8", public_url))
+        }
+        if req.route_id() == ROUTE_MCP {
+            let scope = try {
+                check_auth(req)?
+            } catch {
+                e => return .Reply(app_error_response(e))
+            }
+            return .Reply(handle_mcp_request(req, scope))
+        }
+        if req.route_id() == ROUTE_APP_VERSION {
+            let has_apk = !apk_path.is_empty() && (std.sys.Fs.exists(apk_path) ?? false)
+            return .Reply(
+                http.Response.json<AppVersionInfo>(
+                    200u16,
+                    AppVersionInfo {
+                        version_code: ANDROID_VERSION_CODE,
+                        version_name: ANDROID_VERSION_NAME,
+                        apk_available: has_apk,
+                        apk_url: "/download/todo-app.apk",
+                        linux_version: LINUX_VERSION_NAME,
+                        linux_url: "/download/linux/todo_gtk.py",
+                        linux_install_url: "/download/linux/install.sh",
+                        macos_version: MACOS_VERSION_NAME,
+                        macos_url: "/download/macos/Todo.zip",
+                        macos_install_url: "/download/macos/install.sh",
+                    },
+                ),
+            )
+        }
+        if req.route_id() == ROUTE_HEALTH {
+            return .Reply(
+                http.Response.json<HealthStatus>(
+                    200u16,
+                    HealthStatus {
+                        ok: true,
+                        app: "todo-app",
+                        db: "bsqlite",
+                        sse: http.SseHub.is_active(),
+                        auth_required: !ApiAuth.required_token().is_empty(),
+                    },
+                ),
+            )
+        }
+        if req.route_id() == ROUTE_EVENTS {
+            let _ = try {
+                check_auth(req)?
+            } catch {
+                e => return .Reply(app_error_response(e))
+            }
+            let _ = http.SseHub.subscribe(meta.conn_id, SYNC_TOPIC)
+            let _ = http.SseHub.push_to(
+                meta.conn_id,
+                http.SseFrame { event: "connected", id: "", data: "{\"status\":\"live\"}" },
+            )
+            return .Sse {
+                head: http.ResponseHead {},
+                config: http.SseConfig { heartbeat_ms: 15_000u64 },
+                flight: http.FlightId.new(meta.request_id),
+            }
+        }
+        .Reply(handle_api(req))
+    }
+
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        if meta.route_id == ROUTE_EVENTS {
+            http.SseHub.unsubscribe_all(meta.conn_id)
+        }
+    }
+}

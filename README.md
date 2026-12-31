@@ -1,0 +1,277 @@
+# Todo — Data-Sovereign, Self-Hosted Todoist Replacement
+
+A fast, private, **data-sovereign** task manager you own end-to-end. All your projects, tasks, subtasks, labels, and comments live in a single standard **SQLite** database (`todo.db`) on hardware you control — with zero cloud accounts, zero subscriptions, zero telemetry, and native offline-first clients for **Web, Android, Linux, macOS, iOS/iPadOS, CLI, and AI agents (MCP)**.
+
+The backend is a single ~6 MB native binary written in [Blood](https://github.com/anomalyco/blood) (`pkg/http` + Server-Sent Events + pure-Blood `bsqlite`), idling at ~1.5 MB RAM.
+
+---
+
+## Key Features
+
+### Task Management & Organization
+- **Todoist-style Views:** **Inbox**, **Today** (Today tasks at the top, Overdue right below with one-click *Reschedule all to Today*), **Upcoming** (grouped by date), **All Open**, **Completed**, **Projects**, **Labels**, and instant **Search**.
+- **Rich Tasks:** Priority levels **`P1`–`P4`** (color-coded rings, type-refined `1..=4` in Blood), descriptions, **subtasks**, **comments**, **due dates**, **deadlines**, **labels**, and **drag-to-reorder**.
+- **Calendar Date Pickers:** Native date pickers across every platform (`Gtk.Calendar` on Linux, Material 3 `DatePickerDialog` on Android, SwiftUI `DatePicker` on macOS/iOS, `<input type="date">` on Web) plus one-tap **Today / +1d / +1w / Clear** shortcuts.
+- **Full Project & Label Management:** Create projects directly from the sidebar *or* inline from the New/Edit Task dialog, rename/recolor projects and labels, and safely delete projects (deleting a project automatically moves its tasks to **Inbox** — tasks are never lost; deleting all tasks leaves the project intact).
+- **Inline Delete & Quick-Reschedule:** Delete or reschedule (`Today`, `+1d`, `+1w`) tasks directly from the list without opening a modal.
+
+### Natural-Language Quick-Add & Recurring Tasks
+- **Quick-Add NLP:** Type naturally in the Quick-Add bar, CLI, or MCP tools:
+  ```text
+  Pay rent tomorrow p1 #Finances @bills every month
+  ```
+  Recognizes `today`, `tomorrow`, `next mon`..`sun`, `next week`, `p1`–`p4`, `#Project`, `@label`, and recurrence rules.
+- **Smart Recurrence:** Pick a preset (**Every day**, **Every weekday**, **Every week**, **Every 2 weeks**, **Every month**, **Every year**) or enter custom rules like `every 3 days`, `every friday`, or `every 1st Mar`. Completing a recurring task automatically calculates and advances `due_date` instead of closing it.
+
+### Real-Time & Offline-First Sync
+- **Instant Live Sync:** Every create, edit, complete, delete, or reorder broadcasts over **Server-Sent Events (`/api/events`)** so all open Web, Android, Linux, and macOS/iOS clients update in real time.
+- **True Offline-First Native Clients:** Android (Room SQLite), Linux (local SQLite), and Apple (atomic local cache) store a full local snapshot plus a FIFO mutation outbox (`pending_ops`). Create, edit, complete, and delete tasks offline — changes automatically replay and reconcile the instant connectivity returns.
+
+### Multi-Platform Native Clients (Self-Hosted Distribution)
+- **Web UI:** Zero-dependency responsive dark-mode app embedded directly in the server binary (no Node build step).
+- **Android (`android/`):** Native **Kotlin + Jetpack Compose (Material 3) + Room** app with a **Home-Screen Widget**, **due-task push reminders** (WorkManager), offline sync, and **one-tap in-app self-updates** directly from your server (`/api/app-version` + `/download/todo-app.apk`).
+- **Linux (`linux/`):** Native **GTK4 + Libadwaita** desktop app (Ubuntu, Debian, Arch/Omarchy) with one-line self-hosted installer (`curl | bash`) and **in-app / CLI self-updates** (`todo-app --update`).
+- **macOS & iOS/iPadOS (`apple/`):** Zero-dependency universal **SwiftUI** app with a **macOS Menu Bar popover (`MenuBarExtra`)**, `⌘N` / `⌘R` shortcuts, swipe actions on iOS, and a one-line macOS installer.
+- **CLI (`cli/todo`):** Thin zero-dependency Python CLI with `--json` output for terminal workflows and shell scripts.
+
+### Built-In AI Agent Integration (MCP + Scoped Tokens)
+- **Streamable HTTP MCP Server (`/mcp`):** Built directly into `todo-server` (JSON-RPC 2.0, protocol `2025-03-26`) — no extra daemon or port required. Exposes 10 typed tools (`todo_list`, `todo_get`, `todo_add`, `todo_update`, `todo_complete`, `todo_reopen`, `todo_delete`, `todo_comment`, `todo_projects`, `todo_labels`).
+- **Scoped Bearer Tokens:** Separate optional tokens for full access (`TODO_API_KEY`), **delete-protected autonomous agents** (`TODO_AGENT_TOKEN` — can read, add, update, complete, and comment, but all `DELETE` and `todo_delete` calls are rejected with `403`/error), and **read-only** clients (`TODO_READONLY_TOKEN`).
+
+### One-Time Todoist Migration
+- **`tools/import_todoist.py`:** Idempotent importer using Todoist's unified API v1 (`projects`, `sections`, `labels`, `tasks`, due dates, recurrences, deadlines, descriptions, subtasks). Deduplicates by `external_id` so re-running never creates duplicates, and never saves your Todoist token to disk.
+
+---
+
+## Self-Hosting Setup Guide
+
+### 1. Prerequisites
+- Linux (`x86_64` or `arm64`) or Apple Silicon macOS
+- **Clang 16+** and **lld** (on Ubuntu/Debian: `sudo apt install -y clang lld`)
+- **Blood compiler** (`v0.0.28` or newer):
+  ```sh
+  curl -fsSL https://blood-lang.org/install.sh | sh
+  export PATH="$HOME/.blood/bin:$PATH"
+  ```
+
+### 2. Clone, Test, and Build the Server
+```sh
+git clone https://github.com/repfigit/todo-app.git
+cd todo-app/server
+
+blood pkg fetch
+blood check && blood lint && blood test
+blood build -o ./todo-server
+```
+
+Run it locally to test:
+```sh
+HOST=127.0.0.1 PORT=8095 TODO_DB=../todo.db ./todo-server
+```
+Open **`http://127.0.0.1:8095`** in your browser.
+
+### 3. Configuration Environment Variables
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `HOST` | `127.0.0.1` | Bind IPv4 address (`0.0.0.0` for all interfaces, `127.0.0.1` behind a reverse proxy) |
+| `PORT` | `8090` | Listening TCP port |
+| `TODO_DB` | `todo.db` | Path to the SQLite database file |
+| `TODO_PUBLIC_URL` | *(empty)* | Your public/tailnet URL (e.g. `https://todo.example.com`). When set, `/download/linux/*`, `/download/macos/install.sh`, and `/download/cli/todo` automatically embed your server URL. |
+| `TODO_API_KEY` | *(empty)* | Optional full-access bearer token for `/api/*` and `/mcp` |
+| `TODO_AGENT_TOKEN` | *(empty)* | Optional agent-safe bearer token (allows read/add/update/complete/comment; blocks all deletes) |
+| `TODO_READONLY_TOKEN` | *(empty)* | Optional read-only bearer token |
+| `TODO_APK_PATH` | `android/app/build/outputs/apk/debug/app-debug.apk` | Path served at `/download/todo-app.apk` |
+| `TODO_LINUX_DIR` | `linux` | Directory served at `/download/linux/*` |
+| `TODO_APPLE_DIR` | `apple` | Directory served at `/download/macos/*` |
+| `TODO_CLI_PATH` | `cli/todo` | File served at `/download/cli/todo` |
+
+> **Auth behavior:** If none of `TODO_API_KEY`, `TODO_AGENT_TOKEN`, or `TODO_READONLY_TOKEN` are set, the server runs open (convenient on a private Tailscale tailnet). As soon as any token is set, all `/api/*` and `/mcp` endpoints require a valid `Authorization: Bearer <token>` header (or `?token=` for SSE).
+
+### 4. Run Permanently with `systemd --user` (Linux)
+
+Create `~/.config/systemd/user/todo-app.service`:
+```ini
+[Unit]
+Description=Todo App Server (Blood HTTP + SSE + MCP + bsqlite)
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/path/to/todo-app
+Environment=HOST=127.0.0.1
+Environment=PORT=18095
+Environment=TODO_DB=/path/to/todo-app/todo.db
+Environment=TODO_PUBLIC_URL=https://todo.your-tailnet.ts.net:8095
+Environment=TODO_APK_PATH=/path/to/todo-app/android/app/build/outputs/apk/debug/app-debug.apk
+Environment=TODO_LINUX_DIR=/path/to/todo-app/linux
+Environment=TODO_APPLE_DIR=/path/to/todo-app/apple
+Environment=TODO_CLI_PATH=/path/to/todo-app/cli/todo
+# Optional scoped tokens:
+# Environment=TODO_API_KEY=your-full-secret
+# Environment=TODO_AGENT_TOKEN=your-agent-secret
+# Environment=TODO_READONLY_TOKEN=your-readonly-secret
+ExecStart=/path/to/todo-app/server/todo-server
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target
+```
+
+Enable auto-start on boot:
+```sh
+loginctl enable-linger "$USER"
+systemctl --user daemon-reload
+systemctl --user enable --now todo-app.service
+systemctl --user status todo-app.service
+```
+
+### 5. Enable HTTPS
+
+#### Option A: Private Tailnet via Tailscale Serve (Recommended)
+Zero exposed public ports, automatic valid TLS certificates, WireGuard encryption end-to-end:
+```sh
+sudo tailscale serve --bg --https=8095 http://127.0.0.1:18095
+```
+If your tailnet uses strict ACLs/grants, allow TCP port `8095` from your desktop/laptop/mobile tags to your server.
+
+#### Option B: Reverse Proxy with Caddy or Nginx
+Point Caddy at `127.0.0.1:18095` (Caddy automatically provisions Let's Encrypt TLS and streams SSE without extra config):
+```caddyfile
+todo.example.com {
+    reverse_proxy 127.0.0.1:18095
+}
+```
+*(If using Nginx, add `proxy_buffering off;` and `proxy_read_timeout 3600s;` on `/api/events` so SSE frames flush immediately.)*
+
+---
+
+## Importing Your Existing Todoist Data
+
+Your Todoist API token is only passed via an environment variable and is never stored by the server:
+```sh
+TODOIST_TOKEN="your_todoist_api_token" \
+  python3 tools/import_todoist.py --server https://todo.example.com
+```
+If `TODO_API_KEY` is enabled on your server, pass `--api-key "$TODO_API_KEY"`. Re-running updates items in place by `external_id` without creating duplicates.
+
+---
+
+## Data Sovereignty & Backups
+
+All state lives in a single standard SQLite file (`todo.db`). To take a crash-consistent snapshot safe under active WAL writes (e.g., before `restic`, `borg`, or `rsync`):
+
+```sh
+python3 - /path/to/todo-app/todo.db /var/tmp/todo-backup.db <<'PY'
+import sqlite3, sys
+src = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True, timeout=30)
+dst = sqlite3.connect(sys.argv[2])
+try:
+    src.backup(dst)
+finally:
+    dst.close()
+    src.close()
+chk = sqlite3.connect(f"file:{sys.argv[2]}?mode=ro", uri=True)
+assert chk.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+chk.close()
+PY
+```
+
+---
+
+## Building & Installing Native Clients
+
+Replace `https://todo.example.com` below with your own `TODO_PUBLIC_URL`.
+
+### Linux Desktop (Ubuntu, Debian, Arch / Omarchy)
+Install GTK4 + Libadwaita Python bindings once:
+- **Ubuntu / Debian:** `sudo apt update && sudo apt install -y python3-gi gir1.2-gtk-4.0 gir1.2-adw-1`
+- **Arch / Omarchy:** `sudo pacman -S --needed python-gobject gtk4 libadwaita`
+
+Install directly from your server (self-updating, no git clone required):
+```sh
+curl -fsSL https://todo.example.com/download/linux/install.sh | bash
+```
+Update later via the in-app banner, **Settings → Update & Restart**, or `todo-app --update`.
+
+### Android APK
+Requires **JDK 17+**, **Android SDK (API 35)**, and **Gradle 8.11+**:
+```sh
+cd android
+echo "sdk.dir=$HOME/Android/Sdk" > local.properties
+gradle assembleDebug --no-daemon
+```
+The compiled APK lands at `android/app/build/outputs/apk/debug/app-debug.apk` and is automatically served at `https://todo.example.com/download/todo-app.apk`. Install it on your phone, open **Settings**, and enter your server URL. Future builds with an incremented `versionCode` appear as an in-app one-tap update banner.
+
+### macOS & iOS / iPadOS
+Requires **Xcode 16+** on macOS:
+```sh
+cd apple
+./build.sh macos     # builds universal (arm64 + x86_64) Todo.app
+./build.sh ios       # builds iOS/iPadOS Todo.app
+```
+To serve macOS installs from your server, zip `Todo.app` into `apple/dist/Todo-macos.zip`:
+```sh
+ditto -c -k --keepParent apple/build/macos/Build/Products/Release/Todo.app apple/dist/Todo-macos.zip
+```
+Then install on any Mac with:
+```sh
+curl -fsSL https://todo.example.com/download/macos/install.sh | bash
+```
+For physical iPhones/iPads, open `apple/TodoApp.xcodeproj` in Xcode, pick your Apple ID under **Signing & Capabilities**, and click **Run**.
+
+### `todo` CLI
+Install on any machine with Python 3:
+```sh
+curl -fsSL https://todo.example.com/download/cli/todo -o ~/.local/bin/todo && chmod 755 ~/.local/bin/todo
+```
+Usage:
+```sh
+todo today
+todo add "Book flights tomorrow p2 #Personal @travel"
+todo done 42
+todo reschedule 42 +3d
+todo comment 42 "Confirmation #ABC123"
+todo projects --json
+```
+
+---
+
+## Connecting AI Agents (MCP)
+
+Point any Streamable HTTP MCP client (**OpenCode**, **Claude Code**, **Codex**, **Cursor**, **Hermes/OpenBot**) at `https://todo.example.com/mcp`:
+
+```json
+{
+  "mcp": {
+    "todo": {
+      "type": "remote",
+      "url": "https://todo.example.com/mcp",
+      "headers": {
+        "Authorization": "Bearer YOUR_AGENT_TOKEN"
+      }
+    }
+  }
+}
+```
+*(Omit `headers` if running without bearer tokens on a private tailnet.)*
+
+---
+
+## Repository Structure
+
+```text
+todo-app/
+├── server/          # Blood HTTP/SSE/MCP server, SQLite store, recurrence/NLP engine, embedded Web UI
+├── android/         # Native Kotlin + Jetpack Compose + Room Android app (widget, reminders, updater)
+├── apple/           # Universal SwiftUI macOS + iOS/iPadOS Xcode project + macOS installer
+├── linux/           # Native GTK4 + Libadwaita Linux desktop app + self-updating installer
+├── cli/             # Thin zero-dependency Python CLI (`todo`)
+├── tools/           # Todoist API v1 importer (`import_todoist.py`)
+└── LICENSE          # MIT
+```
+
+## License
+
+MIT — see [LICENSE](LICENSE).

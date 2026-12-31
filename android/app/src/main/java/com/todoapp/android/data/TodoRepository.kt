@@ -1,0 +1,424 @@
+package com.todoapp.android.data
+
+import android.content.Context
+import com.todoapp.android.widget.TodoWidgetProvider
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.serialization.encodeToString
+import java.time.LocalDate
+
+class TodoRepository(context: Context) {
+    private val appContext = context.applicationContext
+    private val prefs = appContext.getSharedPreferences("todo_prefs", Context.MODE_PRIVATE)
+    private val dao = TodoDatabase.get(appContext).dao()
+
+    val api = ApiClient(
+        baseUrlProvider = { serverUrl() },
+        apiKeyProvider = { apiKey() },
+    )
+
+    val projects: Flow<List<ProjectEntity>> = dao.observeProjects()
+    val labels: Flow<List<LabelEntity>> = dao.observeLabels()
+    val tasks: Flow<List<TaskEntity>> = dao.observeTasks()
+    val pendingCount: Flow<Int> = dao.observePendingCount()
+
+    fun serverUrl(): String =
+        prefs.getString("server_url", "http://127.0.0.1:8095") ?: "http://127.0.0.1:8095"
+
+    fun apiKey(): String =
+        prefs.getString("api_key", "") ?: ""
+
+    fun saveSettings(url: String, key: String) {
+        prefs.edit()
+            .putString("server_url", url.trim().trimEnd('/'))
+            .putString("api_key", key.trim())
+            .apply()
+    }
+
+    suspend fun testConnection(): Result<HealthDto> = runCatching { api.health() }
+
+    suspend fun checkAppVersion(): Result<AppVersionDto> = runCatching { api.appVersion() }
+
+    suspend fun sync(): Result<String> = syncMutex.withLock {
+        runCatching {
+            // 1. Replay every queued offline mutation in strict FIFO order
+            val pending = dao.getPendingOps()
+            for (op in pending) {
+                try {
+                    api.executeRaw(op.method, op.path, op.bodyJson)
+                    dao.removeOp(op.opId)
+                } catch (e: Exception) {
+                    // Drop 404 on DELETE/PATCH for already-deleted items so the queue never deadlocks
+                    if (e.message?.contains("HTTP 404") == true) {
+                        dao.removeOp(op.opId)
+                    } else {
+                        SyncWorker.enqueueOnConnect(appContext)
+                        throw e
+                    }
+                }
+            }
+            // 2. Pull authoritative server snapshot and replace local Room cache atomically
+            val snap = api.fetchSync()
+            dao.replaceSnapshot(
+                projects = snap.projects.map { it.toEntity() },
+                labels = snap.labels.map { it.toEntity() },
+                tasks = snap.tasks.map { it.toEntity() },
+            )
+            TodoWidgetProvider.requestUpdate(appContext)
+            snap.today
+        }
+    }
+
+    suspend fun createTask(input: CreateTaskRequest): Result<Unit> = runCatching {
+        try {
+            val created = api.createTask(input)
+            dao.upsertTask(created.toEntity())
+            TodoWidgetProvider.requestUpdate(appContext)
+            sync()
+        } catch (_: Exception) {
+            val tempId = -System.currentTimeMillis()
+            val now = System.currentTimeMillis()
+            dao.upsertTask(
+                TaskEntity(
+                    id = tempId,
+                    projectId = input.projectId ?: 1L,
+                    sectionId = 0L,
+                    parentId = input.parentId,
+                    content = input.content,
+                    description = input.description,
+                    priority = input.priority ?: 1,
+                    priorityCode = priorityCodeOf(input.priority ?: 1),
+                    dueDate = input.dueDate.orEmpty(),
+                    dueString = input.dueString.orEmpty(),
+                    isRecurring = input.isRecurring ?: false,
+                    deadline = input.deadline,
+                    completed = false,
+                    completedAt = 0L,
+                    sortOrder = -now,
+                    labelsCsv = input.labels.joinToString(","),
+                    createdAt = now,
+                    updatedAt = now,
+                ),
+            )
+            dao.enqueueOp(
+                PendingOpEntity(
+                    method = "POST",
+                    path = "/api/tasks",
+                    bodyJson = api.json.encodeToString(input),
+                    localTaskId = tempId,
+                    createdAt = now,
+                ),
+            )
+            TodoWidgetProvider.requestUpdate(appContext)
+            SyncWorker.enqueueOnConnect(appContext)
+        }
+    }
+
+    suspend fun updateTask(task: TaskEntity, input: UpdateTaskRequest): Result<Unit> = runCatching {
+        val nextPrio = input.priority ?: task.priority
+        val updatedLocal = task.copy(
+            content = input.content ?: task.content,
+            description = input.description ?: task.description,
+            projectId = input.projectId ?: task.projectId,
+            priority = nextPrio,
+            priorityCode = priorityCodeOf(nextPrio),
+            dueDate = input.dueDate ?: task.dueDate,
+            dueString = input.dueString ?: task.dueString,
+            isRecurring = input.isRecurring ?: task.isRecurring,
+            deadline = input.deadline ?: task.deadline,
+            labelsCsv = input.labels?.joinToString(",") ?: task.labelsCsv,
+            updatedAt = System.currentTimeMillis(),
+        )
+        dao.upsertTask(updatedLocal)
+        TodoWidgetProvider.requestUpdate(appContext)
+
+        if (task.id < 0) {
+            // Update the queued POST payload for this not-yet-synced task
+            val createReq = CreateTaskRequest(
+                content = updatedLocal.content,
+                description = updatedLocal.description,
+                projectId = updatedLocal.projectId,
+                parentId = updatedLocal.parentId,
+                priority = updatedLocal.priority,
+                dueDate = updatedLocal.dueDate.ifEmpty { null },
+                dueString = updatedLocal.dueString.ifEmpty { null },
+                isRecurring = updatedLocal.isRecurring,
+                deadline = updatedLocal.deadline,
+                labels = updatedLocal.labelsList(),
+                quickAdd = false,
+            )
+            dao.updatePendingCreatePayload(task.id, api.json.encodeToString(createReq))
+            SyncWorker.enqueueOnConnect(appContext)
+            return@runCatching
+        }
+
+        try {
+            val updated = api.updateTask(task.id, input)
+            dao.upsertTask(updated.toEntity())
+            sync()
+        } catch (_: Exception) {
+            dao.enqueueOp(
+                PendingOpEntity(
+                    method = "PATCH",
+                    path = "/api/tasks/${task.id}",
+                    bodyJson = api.json.encodeToString(input),
+                    createdAt = System.currentTimeMillis(),
+                ),
+            )
+            SyncWorker.enqueueOnConnect(appContext)
+        }
+    }
+
+    suspend fun toggleComplete(task: TaskEntity): Result<Unit> = runCatching {
+        val action = if (task.completed) "reopen" else "complete"
+        dao.upsertTask(
+            task.copy(
+                completed = if (task.isRecurring) false else !task.completed,
+                updatedAt = System.currentTimeMillis(),
+            ),
+        )
+        TodoWidgetProvider.requestUpdate(appContext)
+
+        if (task.id < 0) {
+            // Completed an offline-created task before sync: remove it locally & cancel creation
+            if (!task.completed) {
+                dao.deleteTask(task.id)
+                dao.removeOpsForLocalTask(task.id)
+            }
+            return@runCatching
+        }
+
+        try {
+            val updated = if (task.completed) api.reopenTask(task.id) else api.completeTask(task.id)
+            dao.upsertTask(updated.toEntity())
+            sync()
+        } catch (_: Exception) {
+            dao.enqueueOp(
+                PendingOpEntity(
+                    method = "POST",
+                    path = "/api/tasks/${task.id}/$action",
+                    bodyJson = "{}",
+                    createdAt = System.currentTimeMillis(),
+                ),
+            )
+            SyncWorker.enqueueOnConnect(appContext)
+        }
+    }
+
+    suspend fun deleteTask(task: TaskEntity): Result<Unit> = runCatching {
+        dao.deleteTask(task.id)
+        TodoWidgetProvider.requestUpdate(appContext)
+        if (task.id < 0) {
+            dao.removeOpsForLocalTask(task.id)
+            return@runCatching
+        }
+        try {
+            api.deleteTask(task.id)
+            sync()
+        } catch (_: Exception) {
+            dao.enqueueOp(
+                PendingOpEntity(
+                    method = "DELETE",
+                    path = "/api/tasks/${task.id}",
+                    bodyJson = "",
+                    createdAt = System.currentTimeMillis(),
+                ),
+            )
+            SyncWorker.enqueueOnConnect(appContext)
+        }
+    }
+
+    suspend fun createProject(name: String, color: String = "blue"): Result<Long> = runCatching {
+        val req = CreateProjectRequest(name = name, color = color)
+        try {
+            val created = api.createProject(req)
+            dao.upsertProject(created.toEntity())
+            sync()
+            created.id
+        } catch (_: Exception) {
+            val now = System.currentTimeMillis()
+            val tempId = -now
+            dao.upsertProject(
+                ProjectEntity(
+                    id = tempId,
+                    name = name,
+                    color = color,
+                    isInbox = false,
+                    isFavorite = false,
+                    sortOrder = now,
+                    openCount = 0,
+                ),
+            )
+            dao.enqueueOp(
+                PendingOpEntity(
+                    method = "POST",
+                    path = "/api/projects",
+                    bodyJson = api.json.encodeToString(req),
+                    createdAt = now,
+                ),
+            )
+            SyncWorker.enqueueOnConnect(appContext)
+            tempId
+        }
+    }
+
+    suspend fun updateProject(id: Long, name: String, color: String): Result<Unit> = runCatching {
+        val req = UpdateProjectRequest(name = name, color = color)
+        dao.upsertProject(
+            ProjectEntity(
+                id = id,
+                name = name,
+                color = color,
+                isInbox = false,
+                isFavorite = false,
+                sortOrder = 0,
+                openCount = 0,
+            ),
+        )
+        if (id < 0) return@runCatching
+        try {
+            api.updateProject(id, req)
+            sync()
+        } catch (_: Exception) {
+            dao.enqueueOp(
+                PendingOpEntity(
+                    method = "PATCH",
+                    path = "/api/projects/$id",
+                    bodyJson = api.json.encodeToString(req),
+                    createdAt = System.currentTimeMillis(),
+                ),
+            )
+            SyncWorker.enqueueOnConnect(appContext)
+        }
+    }
+
+    suspend fun deleteProject(id: Long): Result<Unit> = runCatching {
+        dao.deleteProject(id)
+        if (id < 0) return@runCatching
+        try {
+            api.deleteProject(id)
+            sync()
+        } catch (_: Exception) {
+            dao.enqueueOp(
+                PendingOpEntity(
+                    method = "DELETE",
+                    path = "/api/projects/$id",
+                    bodyJson = "",
+                    createdAt = System.currentTimeMillis(),
+                ),
+            )
+            SyncWorker.enqueueOnConnect(appContext)
+        }
+    }
+
+    suspend fun createLabel(name: String, color: String = "charcoal"): Result<Unit> = runCatching {
+        val req = CreateLabelRequest(name = name, color = color)
+        try {
+            api.createLabel(req)
+            sync()
+        } catch (_: Exception) {
+            val now = System.currentTimeMillis()
+            dao.upsertLabel(LabelEntity(id = -now, name = name, color = color, isFavorite = false))
+            dao.enqueueOp(
+                PendingOpEntity(
+                    method = "POST",
+                    path = "/api/labels",
+                    bodyJson = api.json.encodeToString(req),
+                    createdAt = now,
+                ),
+            )
+            SyncWorker.enqueueOnConnect(appContext)
+        }
+    }
+
+    suspend fun updateLabel(id: Long, name: String, color: String): Result<Unit> = runCatching {
+        val req = UpdateLabelRequest(name = name, color = color)
+        dao.upsertLabel(LabelEntity(id = id, name = name, color = color, isFavorite = false))
+        if (id < 0) return@runCatching
+        try {
+            api.updateLabel(id, req)
+            sync()
+        } catch (_: Exception) {
+            dao.enqueueOp(
+                PendingOpEntity(
+                    method = "PATCH",
+                    path = "/api/labels/$id",
+                    bodyJson = api.json.encodeToString(req),
+                    createdAt = System.currentTimeMillis(),
+                ),
+            )
+            SyncWorker.enqueueOnConnect(appContext)
+        }
+    }
+
+    suspend fun deleteLabel(id: Long): Result<Unit> = runCatching {
+        dao.deleteLabel(id)
+        if (id < 0) return@runCatching
+        try {
+            api.deleteLabel(id)
+            sync()
+        } catch (_: Exception) {
+            dao.enqueueOp(
+                PendingOpEntity(
+                    method = "DELETE",
+                    path = "/api/labels/$id",
+                    bodyJson = "",
+                    createdAt = System.currentTimeMillis(),
+                ),
+            )
+            SyncWorker.enqueueOnConnect(appContext)
+        }
+    }
+
+    companion object {
+        private val syncMutex = Mutex()
+
+        fun todayIso(): String = LocalDate.now().toString()
+
+        fun priorityCodeOf(p: Int): String = when (p) {
+            4 -> "P1"
+            3 -> "P2"
+            2 -> "P3"
+            else -> "P4"
+        }
+    }
+}
+
+private fun ProjectDto.toEntity() = ProjectEntity(
+    id = id,
+    name = name,
+    color = color,
+    isInbox = isInbox,
+    isFavorite = isFavorite,
+    sortOrder = sortOrder,
+    openCount = openCount,
+)
+
+private fun LabelDto.toEntity() = LabelEntity(
+    id = id,
+    name = name,
+    color = color,
+    isFavorite = isFavorite != 0L,
+)
+
+private fun TaskDto.toEntity() = TaskEntity(
+    id = id,
+    projectId = projectId,
+    sectionId = sectionId,
+    parentId = parentId,
+    content = content,
+    description = description,
+    priority = priority,
+    priorityCode = priorityCode,
+    dueDate = dueDate,
+    dueString = dueString,
+    isRecurring = isRecurring,
+    deadline = deadline,
+    completed = completed,
+    completedAt = completedAt,
+    sortOrder = sortOrder,
+    labelsCsv = labels.joinToString(","),
+    createdAt = createdAt,
+    updatedAt = updatedAt,
+)

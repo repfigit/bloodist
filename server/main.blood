@@ -1,0 +1,130 @@
+namespace todo
+
+priv fn read_port() -> u16 needs { std.sys.Env } {
+    let .Some(raw) = std.sys.Env.var("PORT") else { return 8090u16 }
+    let parsed = std.num.parse_u64(raw.trim()) ?? 8090u64
+    if parsed == 0 || parsed > 65535 {
+        return 8090u16
+    }
+    parsed.to_u16()
+}
+
+priv fn read_db_path() -> str needs { std.sys.Env } {
+    std.sys.Env.var("TODO_DB") ?? "todo.db"
+}
+
+priv fn read_apk_path() -> str needs { std.sys.Env } {
+    std.sys.Env.var("TODO_APK_PATH") ?? "android/app/build/outputs/apk/debug/app-debug.apk"
+}
+
+priv fn read_linux_dir() -> str needs { std.sys.Env } {
+    std.sys.Env.var("TODO_LINUX_DIR") ?? "linux"
+}
+
+priv fn read_apple_dir() -> str needs { std.sys.Env } {
+    std.sys.Env.var("TODO_APPLE_DIR") ?? "apple"
+}
+
+priv fn read_cli_path() -> str needs { std.sys.Env } {
+    std.sys.Env.var("TODO_CLI_PATH") ?? "cli/todo"
+}
+
+priv fn read_public_url() -> str needs { std.sys.Env } {
+    let raw = (std.sys.Env.var("TODO_PUBLIC_URL") ?? "").trim()
+    if raw.ends_with("/") && raw.len() > 1 {
+        return raw[0..raw.len() - 1].clone()
+    }
+    raw
+}
+
+priv fn parse_ipv4(raw: str) -> Option<u32> {
+    let parts = raw.trim().split(".")
+    if parts.len() != 4 {
+        return .None
+    }
+    let out: u32 = 0u32
+    for part in parts {
+        let n = std.num.parse_u64(part) catch {
+            std.Malformed { .. } | std.Overflow { .. } => return .None
+        }
+        if n > 255 {
+            return .None
+        }
+        out = (out << 8u32) | n.to_u32()
+    }
+    .Some(out)
+}
+
+priv fn read_bind_addr() -> (u32, str) needs { std.sys.Env } {
+    let raw = (std.sys.Env.var("HOST") ?? "127.0.0.1").trim()
+    if raw == "0.0.0.0" || raw == "*" {
+        return (http.ANY_ADDR, "0.0.0.0")
+    }
+    if raw == "127.0.0.1" || raw == "localhost" {
+        return (http.LOOPBACK, "127.0.0.1")
+    }
+    match parse_ipv4(raw) {
+        .Some(ip) => (ip, raw)
+        .None => (http.LOOPBACK, "127.0.0.1")
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let port = read_port()
+        let (addr, host_label) = read_bind_addr()
+        let db_path = read_db_path()
+        let apk_path = read_apk_path()
+        let linux_dir = read_linux_dir()
+        let apple_dir = read_apple_dir()
+        let cli_path = read_cli_path()
+        let public_url = read_public_url()
+        let api_key = (std.sys.Env.var("TODO_API_KEY") ?? "").trim()
+        let agent_key = (std.sys.Env.var("TODO_AGENT_TOKEN") ?? "").trim()
+        let ro_key = (std.sys.Env.var("TODO_READONLY_TOKEN") ?? "").trim()
+        try {
+            provide {
+                sql.sqlite.Open(db_path, .{}),
+                http.SseHub.Memory(http.SseHubConfig {}),
+                http.Ticker.None,
+                http.WorkerLane.None,
+                http.PipeLane.None,
+                ApiAuth.Tokens(api_key, agent_key, ro_key),
+                TodoStore.Sqlite,
+                TodoExchange(apk_path, linux_dir, apple_dir, cli_path, public_url),
+            } {
+                TodoStore.init()?
+                std.sys.Stdio.write_out(
+                    "Todo server listening on http://$host_label:$port (db: $db_path)\n",
+                )?
+                http.serve_exchange(port, http.ServeOptions { addr })?
+            }
+            0u8
+        } catch {
+            AppError.InvalidInput { message } => {
+                std.sys.Stdio.eprintln("todo invalid input: $message")
+                1u8
+            }
+            AppError.NotFound { entity, id } => {
+                std.sys.Stdio.eprintln("todo not found: $entity $id")
+                1u8
+            }
+            AppError.Unauthorized => {
+                std.sys.Stdio.eprintln("todo unauthorized")
+                1u8
+            }
+            AppError.Storage { message } => {
+                std.sys.Stdio.eprintln("todo storage error: $message")
+                1u8
+            }
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("todo io error ($kind) on $path")
+                1u8
+            }
+            _ => {
+                std.sys.Stdio.eprintln("todo server failed to start")
+                1u8
+            }
+        }
+    }
+}
