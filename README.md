@@ -4,6 +4,20 @@ A fast, private, **data-sovereign** task manager you own end-to-end. All your pr
 
 The backend is a single ~6 MB native binary written in [Blood](https://github.com/anomalyco/blood) (`pkg/http` + Server-Sent Events + pure-Blood `bsqlite`), idling at ~1.5 MB RAM.
 
+> **Prebuilt binaries** for Windows (`Todo.exe`), macOS (`Todo.app`), Android (`APK`), Linux GTK4, and the `todo` CLI are published on [GitHub Releases](https://github.com/repfigit/todo-app/releases) with SHA-256 checksums.
+
+## Platform Support
+
+| Platform | Tech | Offline Sync | Live SSE | Self-Update | Distribution |
+|---|---|---|---|---|---|
+| **Server + Web UI** | Blood (`pkg/http` + `bsqlite`) | — | Yes | — | Single native binary |
+| **Android** | Kotlin + Jetpack Compose + Room | Yes | Yes | In-app banner | GitHub Releases / `/download/todo-app.apk` |
+| **Windows (10/11 x64)** | Rust (`eframe`/`egui`) | Yes | Yes | In-app banner | GitHub Releases / `/download/windows/install.ps1` |
+| **Linux (Ubuntu & Omarchy)** | GTK4 + Libadwaita | Yes | Yes | In-app / `--update` | GitHub Releases / `/download/linux/install.sh` |
+| **macOS (Apple Silicon + Intel)** | Universal SwiftUI (`MenuBarExtra`) | Yes | Yes | Re-run installer | GitHub Releases / `/download/macos/install.sh` |
+| **iPhone & iPad (iOS 17+)** | Universal SwiftUI (`apple/TodoApp.xcodeproj`) | Yes | Yes | Xcode / TestFlight | Build & sign in Xcode |
+| **CLI & AI Agents** | Python CLI + Streamable HTTP `/mcp` | — | Live writes | — | `/download/cli/todo` & `/mcp` |
+
 ---
 
 ## Key Features
