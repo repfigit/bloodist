@@ -43,7 +43,7 @@ test "full todo api lifecycle, recurrence, import, and sse broadcast" {
         http.SseHub.Memory(http.SseHubConfig {}),
         ApiAuth.Open,
         TodoStore.Sqlite,
-        TodoExchange("", "", "", "", ""),
+        TodoExchange("", "", "", "", "", ""),
     } {
         TodoStore.init()?
         let server = http.TestServer.new()?
@@ -155,7 +155,7 @@ test "mcp endpoint and scoped agent tokens enforce permissions" {
         http.SseHub.Memory(http.SseHubConfig {}),
         ApiAuth.Tokens("full-secret", "agent-secret", "ro-secret"),
         TodoStore.Sqlite,
-        TodoExchange("", "", "", "", ""),
+        TodoExchange("", "", "", "", "", ""),
     } {
         TodoStore.init()?
         let server = http.TestServer.new()?

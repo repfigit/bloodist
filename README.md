@@ -1,6 +1,6 @@
 # Todo — Data-Sovereign, Self-Hosted Todoist Replacement
 
-A fast, private, **data-sovereign** task manager you own end-to-end. All your projects, tasks, subtasks, labels, and comments live in a single standard **SQLite** database (`todo.db`) on hardware you control — with zero cloud accounts, zero subscriptions, zero telemetry, and native offline-first clients for **Web, Android, Linux, macOS, iOS/iPadOS, CLI, and AI agents (MCP)**.
+A fast, private, **data-sovereign** task manager you own end-to-end. All your projects, tasks, subtasks, labels, and comments live in a single standard **SQLite** database (`todo.db`) on hardware you control — with zero cloud accounts, zero subscriptions, zero telemetry, and native offline-first clients for **Web, Android, Windows, Linux, macOS, iPhone/iPad (iOS/iPadOS), CLI, and AI agents (MCP)**.
 
 The backend is a single ~6 MB native binary written in [Blood](https://github.com/anomalyco/blood) (`pkg/http` + Server-Sent Events + pure-Blood `bsqlite`), idling at ~1.5 MB RAM.
 
@@ -31,7 +31,8 @@ The backend is a single ~6 MB native binary written in [Blood](https://github.co
 - **Web UI:** Zero-dependency responsive dark-mode app embedded directly in the server binary (no Node build step).
 - **Android (`android/`):** Native **Kotlin + Jetpack Compose (Material 3) + Room** app with a **Home-Screen Widget**, **due-task push reminders** (WorkManager), offline sync, and **one-tap in-app self-updates** directly from your server (`/api/app-version` + `/download/todo-app.apk`).
 - **Linux (`linux/`):** Native **GTK4 + Libadwaita** desktop app (Ubuntu, Debian, Arch/Omarchy) with one-line self-hosted installer (`curl | bash`) and **in-app / CLI self-updates** (`todo-app --update`).
-- **macOS & iOS/iPadOS (`apple/`):** Zero-dependency universal **SwiftUI** app with a **macOS Menu Bar popover (`MenuBarExtra`)**, `⌘N` / `⌘R` shortcuts, swipe actions on iOS, and a one-line macOS installer.
+- **Windows (`windows/`):** Single 5 MB standalone native Rust (`eframe`/`egui`) `.exe` with embedded icon, zero runtime dependencies (Windows 10/11), calendar date pickers, offline cache + FIFO outbox, live SSE, in-app self-updater, and one-line PowerShell installer.
+- **macOS, iPhone & iPad (`apple/`):** Zero-dependency universal **SwiftUI** app (`TARGETED_DEVICE_FAMILY = 1,2` for iPhone + iPad, plus universal `arm64 + x86_64` macOS) with a **macOS Menu Bar popover (`MenuBarExtra`)**, `⌘N` / `⌘R` shortcuts, swipe actions on iPhone/iPad, and a one-line macOS installer.
 - **CLI (`cli/todo`):** Thin zero-dependency Python CLI with `--json` output for terminal workflows and shell scripts.
 
 ### Built-In AI Agent Integration (MCP + Scoped Tokens)
@@ -84,6 +85,7 @@ Open **`http://127.0.0.1:8095`** in your browser.
 | `TODO_APK_PATH` | `android/app/build/outputs/apk/debug/app-debug.apk` | Path served at `/download/todo-app.apk` |
 | `TODO_LINUX_DIR` | `linux` | Directory served at `/download/linux/*` |
 | `TODO_APPLE_DIR` | `apple` | Directory served at `/download/macos/*` |
+| `TODO_WINDOWS_DIR` | `windows` | Directory served at `/download/windows/*` |
 | `TODO_CLI_PATH` | `cli/todo` | File served at `/download/cli/todo` |
 
 > **Auth behavior:** If none of `TODO_API_KEY`, `TODO_AGENT_TOKEN`, or `TODO_READONLY_TOKEN` are set, the server runs open (convenient on a private Tailscale tailnet). As soon as any token is set, all `/api/*` and `/mcp` endpoints require a valid `Authorization: Bearer <token>` header (or `?token=` for SSE).
@@ -204,12 +206,24 @@ gradle assembleDebug --no-daemon
 ```
 The compiled APK lands at `android/app/build/outputs/apk/debug/app-debug.apk` and is automatically served at `https://todo.example.com/download/todo-app.apk`. Install it on your phone, open **Settings**, and enter your server URL. Future builds with an incremented `versionCode` appear as an in-app one-tap update banner.
 
-### macOS & iOS / iPadOS
-Requires **Xcode 16+** on macOS:
+### Windows (Windows 10 / 11 `x86_64`)
+One-line PowerShell installer directly from your server (downloads standalone `Todo.exe`, saves default server URL, creates Start Menu shortcut):
+```powershell
+irm https://todo.example.com/download/windows/install.ps1 | iex
+```
+Or build `Todo.exe` yourself (natively on Windows with Rust, or cross-compiled from Linux with MinGW-w64):
+```sh
+cd windows
+cargo build --release --target x86_64-pc-windows-gnu
+cp target/x86_64-pc-windows-gnu/release/Todo.exe dist/Todo.exe
+```
+
+### macOS, iPhone & iPad (Universal SwiftUI)
+Requires **Xcode 16+** on macOS (`apple/TodoApp.xcodeproj` targets macOS 14+ and **iPhone + iPad iOS 17+**):
 ```sh
 cd apple
 ./build.sh macos     # builds universal (arm64 + x86_64) Todo.app
-./build.sh ios       # builds iOS/iPadOS Todo.app
+./build.sh ios       # builds iPhone & iPad (arm64) Todo.app
 ```
 To serve macOS installs from your server, zip `Todo.app` into `apple/dist/Todo-macos.zip`:
 ```sh
@@ -219,7 +233,7 @@ Then install on any Mac with:
 ```sh
 curl -fsSL https://todo.example.com/download/macos/install.sh | bash
 ```
-For physical iPhones/iPads, open `apple/TodoApp.xcodeproj` in Xcode, pick your Apple ID under **Signing & Capabilities**, and click **Run**.
+For physical **iPhones and iPads**, open `apple/TodoApp.xcodeproj` in Xcode on a Mac, select your Apple ID under **Signing & Capabilities**, connect your iPhone/iPad, and click **Run** (Apple requires a signed provisioning profile for physical iOS devices; free Apple IDs work for personal installs, or use TestFlight with an Apple Developer account).
 
 ### `todo` CLI
 Install on any machine with Python 3:
@@ -265,7 +279,8 @@ Point any Streamable HTTP MCP client (**OpenCode**, **Claude Code**, **Codex**, 
 todo-app/
 ├── server/          # Blood HTTP/SSE/MCP server, SQLite store, recurrence/NLP engine, embedded Web UI
 ├── android/         # Native Kotlin + Jetpack Compose + Room Android app (widget, reminders, updater)
-├── apple/           # Universal SwiftUI macOS + iOS/iPadOS Xcode project + macOS installer
+├── apple/           # Universal SwiftUI macOS + iPhone/iPad (iOS/iPadOS) Xcode project + macOS installer
+├── windows/         # Standalone native Windows x86_64 Rust (egui) app + PowerShell installer
 ├── linux/           # Native GTK4 + Libadwaita Linux desktop app + self-updating installer
 ├── cli/             # Thin zero-dependency Python CLI (`todo`)
 ├── tools/           # Todoist API v1 importer (`import_todoist.py`)

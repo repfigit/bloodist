@@ -325,6 +325,9 @@ pub struct AppVersionInfo {
     pub macos_version: str
     pub macos_url: str
     pub macos_install_url: str
+    pub windows_version: str
+    pub windows_url: str
+    pub windows_install_url: str
 }
 
 pub fn row_to_task_view(r: TaskRow, move labels: Vec<str>) -> TaskView {

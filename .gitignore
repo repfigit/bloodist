@@ -12,6 +12,9 @@ android/local.properties
 apple/build/
 apple/dist/
 apple/TodoApp.xcodeproj/xcuserdata/
+windows/target/
+windows/dist/
+*.exe
 __pycache__/
 *.pyc
 *.apk

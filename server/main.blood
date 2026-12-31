@@ -25,6 +25,10 @@ priv fn read_apple_dir() -> str needs { std.sys.Env } {
     std.sys.Env.var("TODO_APPLE_DIR") ?? "apple"
 }
 
+priv fn read_windows_dir() -> str needs { std.sys.Env } {
+    std.sys.Env.var("TODO_WINDOWS_DIR") ?? "windows"
+}
+
 priv fn read_cli_path() -> str needs { std.sys.Env } {
     std.sys.Env.var("TODO_CLI_PATH") ?? "cli/todo"
 }
@@ -77,6 +81,7 @@ pub fn main() -> u8 {
         let apk_path = read_apk_path()
         let linux_dir = read_linux_dir()
         let apple_dir = read_apple_dir()
+        let windows_dir = read_windows_dir()
         let cli_path = read_cli_path()
         let public_url = read_public_url()
         let api_key = (std.sys.Env.var("TODO_API_KEY") ?? "").trim()
@@ -91,7 +96,7 @@ pub fn main() -> u8 {
                 http.PipeLane.None,
                 ApiAuth.Tokens(api_key, agent_key, ro_key),
                 TodoStore.Sqlite,
-                TodoExchange(apk_path, linux_dir, apple_dir, cli_path, public_url),
+                TodoExchange(apk_path, linux_dir, apple_dir, windows_dir, cli_path, public_url),
             } {
                 TodoStore.init()?
                 std.sys.Stdio.write_out(
