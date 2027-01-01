@@ -1,0 +1,20 @@
+# Bloodist
+
+> Data-sovereign, self-hosted Todoist replacement backed by a single ~6 MB native Blood (`v0.0.30+`) binary and a standard SQLite database (`todo.db`), with offline-first clients for Web, Android, Windows, Linux, macOS, iOS/iPadOS, CLI, and built-in Streamable HTTP MCP.
+
+## For AI Coding Agents Installing Bloodist
+- [Agent Install & Configuration Playbook](docs/LLM-SETUP.md): Step-by-step instructions for an LLM agent to install, configure, secure, verify, and connect Bloodist on a fresh machine.
+- [Main README](README.md): Architecture, features, platform support matrix, and manual setup guide.
+- [Blood Server Package Rules](server/AGENTS.md): Compiler commands (`blood check`, `blood lint`, `blood test`, `blood build`).
+- [Prebuilt Releases](https://github.com/repfigit/bloodist/releases/latest): Prebuilt Linux server, Windows `.exe`, macOS universal `.zip`, Android `.apk`, Linux GTK4, CLI, and `SHA256SUMS.txt`.
+
+## Key Endpoints (Once Running)
+- `GET /health` — Health & `auth_required` status
+- `GET /api/app-version` — Client versions & SHA-256 digests
+- `GET /api/sync` / `GET /api/sync?since_rev=N` — Full or delta sync snapshot
+- `GET /api/events` — Live Server-Sent Events stream (`?token=` allowed only on SSE)
+- `POST /mcp` — Built-in Streamable HTTP MCP server (JSON-RPC 2.0, `2025-03-26`: 15 tools, 4 resources, 3 prompts)
+- `GET /api/briefing` — Structured daily briefing
+- `GET /api/tasks/filter?q=<expr>` — Boolean Filter Query DSL
+- `GET /api/calendar/<secret_token>.ics` — Live RFC 5545 iCalendar feed
+- `GET /api/export?format=json|md` — Full JSON or Markdown export

@@ -5,6 +5,9 @@
 The backend is a single ~6 MB native binary written in [Blood](https://github.com/anomalyco/blood) (`pkg/http` + Server-Sent Events + pure-Blood `bsqlite`), idling at ~1.5 MB RAM.
 
 > **Prebuilt binaries** for Windows (`Bloodist-windows-x86_64.exe`), macOS (`Bloodist-macos-universal.zip`), Android (`APK`), Linux GTK4, and the CLI are published on [GitHub Releases](https://github.com/repfigit/bloodist/releases) with SHA-256 checksums.
+>
+> **Installing with an AI coding agent?** Point OpenCode, Codex, Claude Code, or Cursor at [`llms.txt`](llms.txt) or [`docs/LLM-SETUP.md`](docs/LLM-SETUP.md):
+> *"Read `https://raw.githubusercontent.com/repfigit/bloodist/main/docs/LLM-SETUP.md` and install + configure Bloodist on this machine."*
 
 ## Platform Support
 
@@ -315,8 +318,9 @@ bloodist/
 ├── linux/           # Native GTK4 + Libadwaita Linux desktop app + SHA-256 self-updating installer
 ├── cli/             # Thin zero-dependency Python CLI (`todo`)
 ├── tools/           # Todoist API v1 importer (`import_todoist.py`)
-├── docs/            # Roadmap (`ROADMAP.md`) and peer-audit convergence tracker (`AUDIT-TRACKER.md`)
+├── docs/            # Agent install playbook (`LLM-SETUP.md`), roadmap (`ROADMAP.md`), peer-audit tracker (`AUDIT-TRACKER.md`)
 ├── .github/         # GitHub Actions CI workflow (privacy gate, Python, Windows Rust, Android Kotlin)
+├── llms.txt         # Machine-readable LLM entrypoint & endpoint index
 └── LICENSE          # MIT
 ```
 
