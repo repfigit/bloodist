@@ -1,0 +1,243 @@
+namespace todo
+
+/// Abstract task status in the formal lifecycle + undo model.
+/// 0 = Absent (never created), 1 = Open, 2 = Completed, 3 = Deleted
+@derive(Copy, Eq, Ord, Hash)
+priv struct TaskModelState {
+    priv status: u8
+    priv prev_status: u8
+    priv has_undo: bool
+    priv tombstones: u8
+    priv rev: u8
+}
+
+@derive(Copy, Eq, Ord, Hash)
+priv enum TaskModelAct {
+    Create
+    Complete
+    Reopen
+    Delete
+    Undo
+}
+
+@derive(Copy)
+priv struct TaskSyncModel {
+    priv max_rev: u8
+}
+
+impl verify.Named<TaskModelAct> for TaskSyncModel {
+    fn action_name(_m: Self, a: TaskModelAct) -> str {
+        match a {
+            TaskModelAct.Create => "create"
+            TaskModelAct.Complete => "complete"
+            TaskModelAct.Reopen => "reopen"
+            TaskModelAct.Delete => "delete"
+            TaskModelAct.Undo => "undo"
+        }
+    }
+}
+
+impl verify.Model<TaskModelState, TaskModelAct> for TaskSyncModel {
+    fn init(_m: Self, mut out: Vec<TaskModelState>) {
+        out.push(
+            TaskModelState {
+                status: 0u8,
+                prev_status: 0u8,
+                has_undo: false,
+                tombstones: 0u8,
+                rev: 0u8,
+            },
+        )
+    }
+
+    fn actions(m: Self, s: TaskModelState, mut out: Vec<TaskModelAct>) {
+        if s.rev >= m.max_rev {
+            return
+        }
+        if s.status == 0u8 {
+            out.push(TaskModelAct.Create)
+        }
+        if s.status == 1u8 {
+            out.push(TaskModelAct.Complete)
+            out.push(TaskModelAct.Delete)
+        }
+        if s.status == 2u8 {
+            out.push(TaskModelAct.Reopen)
+            out.push(TaskModelAct.Delete)
+        }
+        if s.has_undo {
+            out.push(TaskModelAct.Undo)
+        }
+    }
+
+    fn step(m: Self, s: TaskModelState, a: TaskModelAct) -> Option<TaskModelState> {
+        if s.rev >= m.max_rev {
+            return .None
+        }
+        let next_rev = s.rev + 1u8
+        match a {
+            TaskModelAct.Create => {
+                if s.status != 0u8 { return .None }
+                .Some(
+                    TaskModelState {
+                        status: 1u8,
+                        prev_status: 0u8,
+                        has_undo: true,
+                        tombstones: s.tombstones,
+                        rev: next_rev,
+                    },
+                )
+            }
+            TaskModelAct.Complete => {
+                if s.status != 1u8 { return .None }
+                .Some(
+                    TaskModelState {
+                        status: 2u8,
+                        prev_status: 1u8,
+                        has_undo: true,
+                        tombstones: s.tombstones,
+                        rev: next_rev,
+                    },
+                )
+            }
+            TaskModelAct.Reopen => {
+                if s.status != 2u8 { return .None }
+                .Some(
+                    TaskModelState {
+                        status: 1u8,
+                        prev_status: 2u8,
+                        has_undo: true,
+                        tombstones: s.tombstones,
+                        rev: next_rev,
+                    },
+                )
+            }
+            TaskModelAct.Delete => {
+                if s.status != 1u8 && s.status != 2u8 { return .None }
+                .Some(
+                    TaskModelState {
+                        status: 3u8,
+                        prev_status: s.status,
+                        has_undo: true,
+                        tombstones: s.tombstones + 1u8,
+                        rev: next_rev,
+                    },
+                )
+            }
+            TaskModelAct.Undo => {
+                if !s.has_undo { return .None }
+                let restored = if s.prev_status == 0u8 { 3u8 } else { s.prev_status }
+                let next_tombs = if s.prev_status == 0u8 { s.tombstones + 1u8 } else { s.tombstones }
+                .Some(
+                    TaskModelState {
+                        status: restored,
+                        prev_status: s.status,
+                        has_undo: false,
+                        tombstones: next_tombs,
+                        rev: next_rev,
+                    },
+                )
+            }
+        }
+    }
+
+    fn check(_m: Self, s: TaskModelState, mut broken: Vec<verify.FailureId>) {
+        if s.status > 3u8 {
+            broken.push(verify.FailureId.invariant("state", .Custom("invalid-status")))
+        }
+        if s.status == 3u8 && s.tombstones == 0u8 {
+            broken.push(verify.FailureId.invariant("delete", .Custom("deleted-without-tombstone")))
+        }
+        if s.tombstones > s.rev {
+            broken.push(verify.FailureId.invariant("sync", .Custom("tombstones-exceed-rev")))
+        }
+        if s.status == 0u8 && s.has_undo {
+            broken.push(verify.FailureId.invariant("undo", .Custom("undo-before-create")))
+        }
+    }
+}
+
+test "verify: task lifecycle, tombstones, and undo state machine is exhaustively proved" {
+    let sp = verify.spec<TaskSyncModel, TaskModelState, TaskModelAct>(TaskSyncModel { max_rev: 6u8 })
+    let found = sp.try_explore(.{ name: "task_sync_undo", deadlock: false })
+    found.verdict.assert_proved()
+    assert found.space.states_len() > 10u64
+}
+
+test "verify: constant_time_eq matches standard equality across tape strings" {
+    verify.property(name: "ct_eq", seed: 101u64, trials: 160u64) { mut t =>
+        let a = std.draw.ascii_str(mut t, 24u64)
+        let same = t.pick(2u64) == 0u64
+        let b = if same { a.clone() } else { std.draw.ascii_str(mut t, 24u64) }
+        constant_time_eq(a, b) == (a == b)
+    }
+}
+
+test "verify: next_recurring_date always advances strictly past base date" {
+    let rules: Vec<str> = [
+        "every day",
+        "every 3 days",
+        "every weekday",
+        "every week",
+        "every 2 weeks",
+        "every month",
+        "every 2 months",
+        "every year",
+        "every 1st Mar",
+        "every mon",
+        "every fri",
+        "every other day",
+    ]
+    verify.property(name: "recurrence_monotonic", seed: 202u64, trials: 160u64) { mut t =>
+        let day_offset = t.uint_span(0u64, 1460u64).to_i64()
+        let origin = std.time.parse_date("2025-01-01") catch {
+            std.Malformed { .. } => return false
+        }
+        let today = std.time.add_days(origin, day_offset)
+        let cur_offset = t.uint_span(0u64, 30u64).to_i64()
+        let cur_date = std.time.add_days(today, cur_offset - 10)
+        let cur_iso = std.time.format_date(cur_date)
+        let rule = rules[t.pick(rules.len())].clone()
+        let next_iso = next_recurring_date(rule, cur_iso, today)
+        let parsed_next = std.time.parse_date(next_iso) catch {
+            std.Malformed { .. } => return false
+        }
+        let base = if cur_date > today { cur_date } else { today }
+        parsed_next > base
+    }
+}
+
+test "verify: parse_quick_add preserves invariants on arbitrary generated inputs" {
+    let prios: Vec<str> = ["", "p1", "p2", "p3", "p4"]
+    let dates: Vec<str> = ["", "today", "tomorrow", "next mon", "every day", "every week", "every 1st Mar"]
+    let projs: Vec<str> = ["", "#Work", "#Home", "#Finance"]
+    let lbls: Vec<str> = ["", "@urgent", "@errands", "@deep"]
+    verify.property(name: "quick_add_invariants", seed: 303u64, trials: 160u64) { mut t =>
+        let origin = std.time.parse_date("2026-06-15") catch {
+            std.Malformed { .. } => return false
+        }
+        let raw_title = std.draw.ascii_str(mut t, 18u64)
+        let title = if raw_title.trim().is_empty() { "Task" } else { raw_title }
+        let p = prios[t.pick(prios.len())]
+        let d = dates[t.pick(dates.len())]
+        let pr = projs[t.pick(projs.len())]
+        let lb = lbls[t.pick(lbls.len())]
+        let input = "$title $p $d $pr $lb"
+        let parsed = parse_quick_add(input, origin)
+        let ok_content = !parsed.content.is_empty()
+        let ok_prio = match parsed.priority {
+            .None => true
+            .Some(v) => v >= 1 && v <= 4
+        }
+        let ok_due = match parsed.due_date {
+            .None => true
+            .Some(ds) => try {
+                let _ = std.time.parse_date(ds)?
+                true
+            } catch {
+                std.Malformed { .. } => false
+            }
+        }
+        ok_content && ok_prio && ok_due
+    }
+}

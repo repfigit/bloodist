@@ -11,6 +11,11 @@ priv struct CountRow {
 }
 
 @derive(sql.Row)
+priv struct SqlTextRow {
+    priv sql: str
+}
+
+@derive(sql.Row)
 priv struct TaskLabelRow {
     priv task_id: i64
     priv label_name: str
@@ -25,6 +30,7 @@ priv struct ProjectCountRow {
 pub service TodoStore {
     fn init() fails { AppError }
     fn snapshot() -> SyncSnapshot fails { AppError }
+    fn snapshot_since(since_rev: i64) -> SyncSnapshot fails { AppError }
     fn list_projects() -> Vec<ProjectView> fails { AppError }
     fn create_project(input: CreateProjectInput) -> ProjectView fails { AppError }
     fn update_project(id: i64, input: UpdateProjectInput) -> ProjectView fails { AppError }
@@ -48,6 +54,12 @@ pub service TodoStore {
     fn create_comment(task_id: i64, content: str) -> Comment fails { AppError }
     fn delete_comment(id: i64) fails { AppError }
     fn import_todoist(payload: TodoistImportPayload) -> ImportSummary fails { AppError }
+    fn list_activity(limit: i64) -> Vec<ActivityEntry> fails { AppError }
+    fn tag_latest_activity(actor: str) fails { AppError }
+    fn undo_last(actor: str) -> UndoResult fails { AppError }
+    fn stats() -> StatsSummary fails { AppError }
+    fn export_json() -> ExportPayload fails { AppError }
+    fn export_markdown() -> str fails { AppError }
 }
 
 priv fn storage_err(e: sql.Error) -> AppError {
@@ -56,6 +68,86 @@ priv fn storage_err(e: sql.Error) -> AppError {
 
 priv fn now_ms() -> i64 needs { std.sys.Clock } {
     std.time.wall_ns() / 1_000_000
+}
+
+priv fn current_sync_rev() -> i64 needs { sql.Db } fails { AppError } {
+    let rows = try {
+        sql.query_as<CountRow>("SELECT val AS n FROM sync_meta WHERE key = 'sync_rev' LIMIT 1", [])?
+    } catch {
+        e => fail storage_err(e)
+    }
+    if rows.is_empty() { 0 } else { rows[0].n }
+}
+
+priv fn bump_sync_rev() -> i64 needs { sql.Db } fails { AppError } {
+    try {
+        let _ = sql.exec("INSERT OR IGNORE INTO sync_meta(key, val) VALUES('sync_rev', 0)", [])?
+        let _ = sql.exec("UPDATE sync_meta SET val = val + 1 WHERE key = 'sync_rev'", [])?
+    } catch {
+        e => fail storage_err(e)
+    }
+    current_sync_rev()?
+}
+
+priv fn record_tombstone(rev: i64, entity: str, entity_id: i64, ts: i64) needs { sql.Db } fails { AppError } {
+    try {
+        let _ = sql.exec(
+            "INSERT INTO tombstones(rev, entity, entity_id, deleted_at) VALUES(?, ?, ?, ?)",
+            [sql.int(rev), sql.text(entity), sql.int(entity_id), sql.int(ts)],
+        )?
+    } catch {
+        e => fail storage_err(e)
+    }
+}
+
+priv struct ActivityRecord {
+    priv rev: i64
+    priv actor: str
+    priv entity: str
+    priv entity_id: i64
+    priv action: str
+    priv summary: str
+    priv before_json: str
+    priv after_json: str
+    priv ts: i64
+}
+
+priv fn record_activity(rec: ActivityRecord) needs { sql.Db } fails { AppError } {
+    try {
+        let _ = sql.exec(
+            "INSERT INTO activity_log(rev, actor, entity, entity_id, action, summary, before_json, after_json, undone, created_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, 0, ?)",
+            [
+                sql.int(rec.rev),
+                sql.text(rec.actor),
+                sql.text(rec.entity),
+                sql.int(rec.entity_id),
+                sql.text(rec.action),
+                sql.text(rec.summary),
+                sql.text(rec.before_json),
+                sql.text(rec.after_json),
+                sql.int(rec.ts),
+            ],
+        )?
+    } catch {
+        e => fail storage_err(e)
+    }
+}
+
+priv fn record_completion(task_id: i64, content: str, due_date: str, ts: i64) needs { sql.Db } fails { AppError } {
+    try {
+        let _ = sql.exec(
+            "INSERT INTO task_completions(task_id, content, due_date, completed_at) VALUES(?, ?, ?, ?)",
+            [sql.int(task_id), sql.text(content), sql.text(due_date), sql.int(ts)],
+        )?
+    } catch {
+        e => fail storage_err(e)
+    }
+}
+
+priv fn date_iso_from_ms(ms: i64) -> str {
+    let ts = std.time.Timestamp { ns: ms * 1_000_000 }
+    let dt = std.time.utc(ts)
+    std.time.format_date(dt.date)
 }
 
 priv fn ensure_inbox() -> i64 needs { sql.Db, std.sys.Clock } fails { AppError } {
@@ -269,6 +361,82 @@ priv fn load_all_task_views() -> Vec<TaskView> needs { sql.Db } fails { AppError
     out
 }
 
+priv fn load_task_views_since(since_rev: i64) -> Vec<TaskView> needs { sql.Db } fails { AppError } {
+    let q = "SELECT id, project_id, section_id, parent_id, content, description, priority, due_date, due_string, is_recurring, deadline, completed, completed_at, sort_order, external_id, created_at, updated_at FROM tasks WHERE rev > ? ORDER BY completed ASC, sort_order ASC, id ASC"
+    let rows = try {
+        sql.query_as<TaskRow>(q, [sql.int(since_rev)])?
+    } catch {
+        e => fail storage_err(e)
+    }
+    let lmap = load_task_labels_map()?
+    let out: Vec<TaskView> = []
+    for r in rows {
+        let lbls = lmap.get_cloned(r.id) ?? []
+        out.push(row_to_task_view(r, move lbls))
+    }
+    out
+}
+
+priv fn build_snapshot(since_rev: i64) -> SyncSnapshot needs { sql.Db, std.sys.Clock } fails { AppError } {
+    let inbox_id = ensure_inbox()?
+    let today = today_iso()
+    let rev = current_sync_rev()?
+    let projects = load_project_views()?
+    let sections = try {
+        sql.query_as<Section>(
+            "SELECT id, project_id, name, sort_order, external_id FROM sections ORDER BY sort_order ASC, id ASC",
+            [],
+        )?
+    } catch {
+        e => fail storage_err(e)
+    }
+    let labels = try {
+        sql.query_as<Label>(
+            "SELECT id, name, color, is_favorite, external_id FROM labels ORDER BY name ASC",
+            [],
+        )?
+    } catch {
+        e => fail storage_err(e)
+    }
+    let all_tasks = load_all_task_views()?
+    let counts = compute_counts(all_tasks.view_of(), inbox_id, today)
+    if since_rev > 0 {
+        let delta_tasks = load_task_views_since(since_rev)?
+        let tombs = try {
+            sql.query_as<Tombstone>(
+                "SELECT id, rev, entity, entity_id, deleted_at FROM tombstones WHERE rev > ? ORDER BY id ASC",
+                [sql.int(since_rev)],
+            )?
+        } catch {
+            e => fail storage_err(e)
+        }
+        return SyncSnapshot {
+            today,
+            server_time_ms: now_ms(),
+            sync_rev: rev,
+            is_delta: true,
+            counts,
+            projects: move projects,
+            sections: move sections,
+            labels: move labels,
+            tasks: move delta_tasks,
+            tombstones: move tombs,
+        }
+    }
+    SyncSnapshot {
+        today,
+        server_time_ms: now_ms(),
+        sync_rev: rev,
+        is_delta: false,
+        counts,
+        projects: move projects,
+        sections: move sections,
+        labels: move labels,
+        tasks: move all_tasks,
+        tombstones: [],
+    }
+}
+
 pub layer TodoStore.Sqlite: TodoStore needs { sql.Db, std.sys.Clock } {
     fn init() fails { AppError } {
         let ddl = r#"
@@ -316,7 +484,8 @@ CREATE TABLE IF NOT EXISTS tasks (
     sort_order INTEGER NOT NULL DEFAULT 0,
     external_id TEXT NOT NULL DEFAULT '',
     created_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL
+    updated_at INTEGER NOT NULL,
+    rev INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS task_labels (
@@ -332,50 +501,81 @@ CREATE TABLE IF NOT EXISTS comments (
     created_at INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS sync_meta (
+    key TEXT PRIMARY KEY,
+    val INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS tombstones (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    rev INTEGER NOT NULL,
+    entity TEXT NOT NULL,
+    entity_id INTEGER NOT NULL,
+    deleted_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS activity_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    rev INTEGER NOT NULL,
+    actor TEXT NOT NULL DEFAULT 'user',
+    entity TEXT NOT NULL,
+    entity_id INTEGER NOT NULL,
+    action TEXT NOT NULL,
+    summary TEXT NOT NULL DEFAULT '',
+    before_json TEXT NOT NULL DEFAULT '',
+    after_json TEXT NOT NULL DEFAULT '',
+    undone INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS task_completions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id INTEGER NOT NULL,
+    content TEXT NOT NULL,
+    due_date TEXT NOT NULL DEFAULT '',
+    completed_at INTEGER NOT NULL
+);
+
+INSERT OR IGNORE INTO sync_meta(key, val) VALUES('sync_rev', 0);
+
 CREATE INDEX IF NOT EXISTS idx_tasks_project ON tasks(project_id);
 CREATE INDEX IF NOT EXISTS idx_tasks_due ON tasks(due_date);
 CREATE INDEX IF NOT EXISTS idx_tasks_external ON tasks(external_id);
 CREATE INDEX IF NOT EXISTS idx_projects_external ON projects(external_id);
+CREATE INDEX IF NOT EXISTS idx_tombstones_rev ON tombstones(rev);
+CREATE INDEX IF NOT EXISTS idx_activity_rev ON activity_log(rev);
+CREATE INDEX IF NOT EXISTS idx_completions_at ON task_completions(completed_at);
 "#
         try {
             sql.exec_script(ddl)?
         } catch {
             e => fail storage_err(e)
         }
+        // Safe idempotent migration for existing databases missing tasks.rev
+        let ddl_rows = try {
+            sql.query_as<SqlTextRow>(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'tasks' LIMIT 1",
+                [],
+            )?
+        } catch {
+            e => fail storage_err(e)
+        }
+        if !ddl_rows.is_empty() && !ddl_rows[0].sql.contains("rev INTEGER") {
+            try {
+                let _ = sql.exec("ALTER TABLE tasks ADD COLUMN rev INTEGER NOT NULL DEFAULT 0", [])?
+            } catch {
+                e => fail storage_err(e)
+            }
+        }
         let _ = ensure_inbox()?
     }
 
     fn snapshot() -> SyncSnapshot fails { AppError } {
-        let inbox_id = ensure_inbox()?
-        let today = today_iso()
-        let projects = load_project_views()?
-        let sections = try {
-            sql.query_as<Section>(
-                "SELECT id, project_id, name, sort_order, external_id FROM sections ORDER BY sort_order ASC, id ASC",
-                [],
-            )?
-        } catch {
-            e => fail storage_err(e)
-        }
-        let labels = try {
-            sql.query_as<Label>(
-                "SELECT id, name, color, is_favorite, external_id FROM labels ORDER BY name ASC",
-                [],
-            )?
-        } catch {
-            e => fail storage_err(e)
-        }
-        let tasks = load_all_task_views()?
-        let counts = compute_counts(tasks.view_of(), inbox_id, today)
-        SyncSnapshot {
-            today,
-            server_time_ms: now_ms(),
-            counts,
-            projects: move projects,
-            sections: move sections,
-            labels: move labels,
-            tasks: move tasks,
-        }
+        build_snapshot(0)?
+    }
+
+    fn snapshot_since(since_rev: i64) -> SyncSnapshot fails { AppError } {
+        build_snapshot(since_rev)?
     }
 
     fn list_projects() -> Vec<ProjectView> fails { AppError } {
@@ -405,7 +605,7 @@ CREATE INDEX IF NOT EXISTS idx_projects_external ON projects(external_id);
         if id_rows.is_empty() {
             fail .Storage { message: "failed to read created project id" }
         }
-        ProjectView {
+        let created = ProjectView {
             id: id_rows[0].id,
             name,
             color,
@@ -414,6 +614,21 @@ CREATE INDEX IF NOT EXISTS idx_projects_external ON projects(external_id);
             sort_order,
             open_count: 0,
         }
+        let rev = bump_sync_rev()?
+        record_activity(
+            ActivityRecord {
+                rev,
+                actor: "user",
+                entity: "project",
+                entity_id: created.id,
+                action: "project_created",
+                summary: "Created project ${created.name}",
+                before_json: "",
+                after_json: std.json.encode<ProjectView>(created),
+                ts,
+            },
+        )?
+        created
     }
 
     fn update_project(id: i64, input: UpdateProjectInput) -> ProjectView fails { AppError } {
@@ -429,6 +644,15 @@ CREATE INDEX IF NOT EXISTS idx_projects_external ON projects(external_id);
             fail .NotFound { entity: "project", id }
         }
         let cur = rows[0].clone()
+        let before_pv = ProjectView {
+            id: cur.id,
+            name: cur.name.clone(),
+            color: cur.color.clone(),
+            is_inbox: cur.is_inbox != 0,
+            is_favorite: cur.is_favorite != 0,
+            sort_order: cur.sort_order,
+            open_count: 0,
+        }
         let next_name = match input.name {
             .Some(n) => validate_required_text("project name", n, 120u64)?
             .None => cur.name.clone()
@@ -458,7 +682,7 @@ CREATE INDEX IF NOT EXISTS idx_projects_external ON projects(external_id);
             e => fail storage_err(e)
         }
         let open_count = if open_rows.is_empty() { 0 } else { open_rows[0].n }
-        ProjectView {
+        let updated = ProjectView {
             id,
             name: next_name,
             color: next_color,
@@ -467,6 +691,21 @@ CREATE INDEX IF NOT EXISTS idx_projects_external ON projects(external_id);
             sort_order: cur.sort_order,
             open_count,
         }
+        let rev = bump_sync_rev()?
+        record_activity(
+            ActivityRecord {
+                rev,
+                actor: "user",
+                entity: "project",
+                entity_id: id,
+                action: "project_updated",
+                summary: "Updated project ${updated.name}",
+                before_json: std.json.encode<ProjectView>(before_pv),
+                after_json: std.json.encode<ProjectView>(updated),
+                ts: now_ms(),
+            },
+        )?
+        updated
     }
 
     fn delete_project(id: i64) fails { AppError } {
@@ -474,8 +713,10 @@ CREATE INDEX IF NOT EXISTS idx_projects_external ON projects(external_id);
         if id == inbox_id {
             fail .InvalidInput { message: "cannot delete Inbox project" }
         }
+        let rev = bump_sync_rev()?
+        let ts = now_ms()
         let affected = try {
-            let _ = sql.exec("UPDATE tasks SET project_id = ?, section_id = 0 WHERE project_id = ?", [sql.int(inbox_id), sql.int(id)])?
+            let _ = sql.exec("UPDATE tasks SET project_id = ?, section_id = 0, rev = ? WHERE project_id = ?", [sql.int(inbox_id), sql.int(rev), sql.int(id)])?
             let _ = sql.exec("DELETE FROM sections WHERE project_id = ?", [sql.int(id)])?
             sql.exec("DELETE FROM projects WHERE id = ?", [sql.int(id)])?
         } catch {
@@ -484,6 +725,20 @@ CREATE INDEX IF NOT EXISTS idx_projects_external ON projects(external_id);
         if affected == 0 {
             fail .NotFound { entity: "project", id }
         }
+        record_tombstone(rev, "project", id, ts)?
+        record_activity(
+            ActivityRecord {
+                rev,
+                actor: "user",
+                entity: "project",
+                entity_id: id,
+                action: "project_deleted",
+                summary: "Deleted project #$id",
+                before_json: "",
+                after_json: "",
+                ts,
+            },
+        )?
     }
 
     fn list_sections(project_id: Option<i64>) -> Vec<Section> fails { AppError } {
@@ -577,7 +832,22 @@ CREATE INDEX IF NOT EXISTS idx_projects_external ON projects(external_id);
         if rows.is_empty() {
             fail .Storage { message: "failed to load label" }
         }
-        rows[0].clone()
+        let created = rows[0].clone()
+        let rev = bump_sync_rev()?
+        record_activity(
+            ActivityRecord {
+                rev,
+                actor: "user",
+                entity: "label",
+                entity_id: created.id,
+                action: "label_created",
+                summary: "Created label @${created.name}",
+                before_json: "",
+                after_json: std.json.encode<Label>(created),
+                ts: now_ms(),
+            },
+        )?
+        created
     }
 
     fn update_label(id: i64, input: UpdateLabelInput) -> Label fails { AppError } {
@@ -605,6 +875,7 @@ CREATE INDEX IF NOT EXISTS idx_projects_external ON projects(external_id);
             .Some(f) => if f { 1 } else { 0 }
             .None => cur.is_favorite
         }
+        let rev = bump_sync_rev()?
         try {
             let _ = sql.exec(
                 "UPDATE labels SET name = ?, color = ?, is_favorite = ? WHERE id = ?",
@@ -615,17 +886,35 @@ CREATE INDEX IF NOT EXISTS idx_projects_external ON projects(external_id);
                     "UPDATE task_labels SET label_name = ? WHERE label_name = ?",
                     [sql.text(next_name), sql.text(cur.name)],
                 )?
+                let _ = sql.exec(
+                    "UPDATE tasks SET rev = ? WHERE id IN (SELECT task_id FROM task_labels WHERE label_name = ?)",
+                    [sql.int(rev), sql.text(next_name)],
+                )?
             }
         } catch {
             e => fail storage_err(e)
         }
-        Label {
+        let updated = Label {
             id,
             name: next_name,
             color: next_color,
             is_favorite: next_fav,
-            external_id: cur.external_id,
+            external_id: cur.external_id.clone(),
         }
+        record_activity(
+            ActivityRecord {
+                rev,
+                actor: "user",
+                entity: "label",
+                entity_id: id,
+                action: "label_updated",
+                summary: "Updated label @${updated.name}",
+                before_json: std.json.encode<Label>(cur),
+                after_json: std.json.encode<Label>(updated),
+                ts: now_ms(),
+            },
+        )?
+        updated
     }
 
     fn delete_label(id: i64) fails { AppError } {
@@ -641,12 +930,32 @@ CREATE INDEX IF NOT EXISTS idx_projects_external ON projects(external_id);
             fail .NotFound { entity: "label", id }
         }
         let lname = rows[0].name.clone()
+        let rev = bump_sync_rev()?
+        let ts = now_ms()
         try {
+            let _ = sql.exec(
+                "UPDATE tasks SET rev = ? WHERE id IN (SELECT task_id FROM task_labels WHERE label_name = ?)",
+                [sql.int(rev), sql.text(lname)],
+            )?
             let _ = sql.exec("DELETE FROM task_labels WHERE label_name = ?", [sql.text(lname)])?
             let _ = sql.exec("DELETE FROM labels WHERE id = ?", [sql.int(id)])?
         } catch {
             e => fail storage_err(e)
         }
+        record_tombstone(rev, "label", id, ts)?
+        record_activity(
+            ActivityRecord {
+                rev,
+                actor: "user",
+                entity: "label",
+                entity_id: id,
+                action: "label_deleted",
+                summary: "Deleted label @$lname",
+                before_json: "",
+                after_json: "",
+                ts,
+            },
+        )?
     }
 
     fn list_tasks(view: str, project_id: Option<i64>, label: str, query: str) -> Vec<TaskView> fails { AppError } {
@@ -766,10 +1075,11 @@ CREATE INDEX IF NOT EXISTS idx_projects_external ON projects(external_id);
             e => fail storage_err(e)
         }
         let ts = now_ms()
+        let rev = bump_sync_rev()?
         let p_i64: i64 = prio.to_u64().to_i64()
         let id_rows = try {
             let _ = sql.exec(
-                "INSERT INTO tasks(project_id, section_id, parent_id, content, description, priority, due_date, due_string, is_recurring, deadline, completed, completed_at, sort_order, external_id, created_at, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, '', ?, ?)",
+                "INSERT INTO tasks(project_id, section_id, parent_id, content, description, priority, due_date, due_string, is_recurring, deadline, completed, completed_at, sort_order, external_id, created_at, updated_at, rev) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, '', ?, ?, ?)",
                 [
                     sql.int(project_id),
                     sql.int(input.section_id),
@@ -784,6 +1094,7 @@ CREATE INDEX IF NOT EXISTS idx_projects_external ON projects(external_id);
                     sql.int(next_pos),
                     sql.int(ts),
                     sql.int(ts),
+                    sql.int(rev),
                 ],
             )?
             sql.query_as<IdRow>("SELECT last_insert_rowid() AS id", [])?
@@ -797,10 +1108,25 @@ CREATE INDEX IF NOT EXISTS idx_projects_external ON projects(external_id);
         if !labels_list.is_empty() {
             set_task_labels(new_id, labels_list.view_of())?
         }
-        select_task_view(new_id)?
+        let created = select_task_view(new_id)?
+        record_activity(
+            ActivityRecord {
+                rev,
+                actor: "user",
+                entity: "task",
+                entity_id: new_id,
+                action: "task_created",
+                summary: "Added \"${created.content}\"",
+                before_json: "",
+                after_json: std.json.encode<TaskView>(created),
+                ts,
+            },
+        )?
+        created
     }
 
     fn update_task(id: i64, input: UpdateTaskInput) -> TaskView fails { AppError } {
+        let before = select_task_view(id)?
         let cur = select_task_row(id)?
         let next_content = match input.content {
             .Some(c) => validate_required_text("task content", c, 500u64)?
@@ -840,6 +1166,7 @@ CREATE INDEX IF NOT EXISTS idx_projects_external ON projects(external_id);
             .None => cur.deadline.clone()
         }
         let ts = now_ms()
+        let rev = bump_sync_rev()?
         let next_completed: i64 = match input.completed {
             .Some(flag) => if flag { 1 } else { 0 }
             .None => cur.completed
@@ -853,7 +1180,7 @@ CREATE INDEX IF NOT EXISTS idx_projects_external ON projects(external_id);
         }
         try {
             let _ = sql.exec(
-                "UPDATE tasks SET project_id = ?, section_id = ?, parent_id = ?, content = ?, description = ?, priority = ?, due_date = ?, due_string = ?, is_recurring = ?, deadline = ?, completed = ?, completed_at = ?, updated_at = ? WHERE id = ?",
+                "UPDATE tasks SET project_id = ?, section_id = ?, parent_id = ?, content = ?, description = ?, priority = ?, due_date = ?, due_string = ?, is_recurring = ?, deadline = ?, completed = ?, completed_at = ?, updated_at = ?, rev = ? WHERE id = ?",
                 [
                     sql.int(next_project),
                     sql.int(next_section),
@@ -868,6 +1195,7 @@ CREATE INDEX IF NOT EXISTS idx_projects_external ON projects(external_id);
                     sql.int(next_completed),
                     sql.int(next_completed_at),
                     sql.int(ts),
+                    sql.int(rev),
                     sql.int(id),
                 ],
             )?
@@ -877,57 +1205,118 @@ CREATE INDEX IF NOT EXISTS idx_projects_external ON projects(external_id);
         if input.labels is .Some(lbls) {
             set_task_labels(id, lbls.view_of())?
         }
-        select_task_view(id)?
+        let updated = select_task_view(id)?
+        record_activity(
+            ActivityRecord {
+                rev,
+                actor: "user",
+                entity: "task",
+                entity_id: id,
+                action: "task_updated",
+                summary: "Updated \"${updated.content}\"",
+                before_json: std.json.encode<TaskView>(before),
+                after_json: std.json.encode<TaskView>(updated),
+                ts,
+            },
+        )?
+        updated
     }
 
     fn complete_task(id: i64) -> TaskView fails { AppError } {
+        let before = select_task_view(id)?
         let cur = select_task_row(id)?
         let ts = now_ms()
+        let rev = bump_sync_rev()?
+        record_completion(id, cur.content, cur.due_date, ts)?
         if cur.is_recurring != 0 && !cur.due_string.is_empty() {
             let next_due = next_recurring_date(cur.due_string, cur.due_date, today_date())
             try {
                 let _ = sql.exec(
-                    "UPDATE tasks SET due_date = ?, completed = 0, completed_at = 0, updated_at = ? WHERE id = ?",
-                    [sql.text(next_due), sql.int(ts), sql.int(id)],
+                    "UPDATE tasks SET due_date = ?, completed = 0, completed_at = 0, updated_at = ?, rev = ? WHERE id = ?",
+                    [sql.text(next_due), sql.int(ts), sql.int(rev), sql.int(id)],
                 )?
             } catch {
                 e => fail storage_err(e)
             }
-            return select_task_view(id)?
+            let after = select_task_view(id)?
+            record_activity(
+                ActivityRecord {
+                    rev,
+                    actor: "user",
+                    entity: "task",
+                    entity_id: id,
+                    action: "task_completed",
+                    summary: "Completed recurring \"${after.content}\" (next: ${after.due_date})",
+                    before_json: std.json.encode<TaskView>(before),
+                    after_json: std.json.encode<TaskView>(after),
+                    ts,
+                },
+            )?
+            return after
         }
         try {
             let _ = sql.exec(
-                "UPDATE tasks SET completed = 1, completed_at = ?, updated_at = ? WHERE id = ?",
-                [sql.int(ts), sql.int(ts), sql.int(id)],
+                "UPDATE tasks SET completed = 1, completed_at = ?, updated_at = ?, rev = ? WHERE id = ?",
+                [sql.int(ts), sql.int(ts), sql.int(rev), sql.int(id)],
             )?
         } catch {
             e => fail storage_err(e)
         }
-        select_task_view(id)?
+        let after = select_task_view(id)?
+        record_activity(
+            ActivityRecord {
+                rev,
+                actor: "user",
+                entity: "task",
+                entity_id: id,
+                action: "task_completed",
+                summary: "Completed \"${after.content}\"",
+                before_json: std.json.encode<TaskView>(before),
+                after_json: std.json.encode<TaskView>(after),
+                ts,
+            },
+        )?
+        after
     }
 
     fn reopen_task(id: i64) -> TaskView fails { AppError } {
-        let _ = select_task_row(id)?
+        let before = select_task_view(id)?
         let ts = now_ms()
+        let rev = bump_sync_rev()?
         try {
             let _ = sql.exec(
-                "UPDATE tasks SET completed = 0, completed_at = 0, updated_at = ? WHERE id = ?",
-                [sql.int(ts), sql.int(id)],
+                "UPDATE tasks SET completed = 0, completed_at = 0, updated_at = ?, rev = ? WHERE id = ?",
+                [sql.int(ts), sql.int(rev), sql.int(id)],
             )?
         } catch {
             e => fail storage_err(e)
         }
-        select_task_view(id)?
+        let after = select_task_view(id)?
+        record_activity(
+            ActivityRecord {
+                rev,
+                actor: "user",
+                entity: "task",
+                entity_id: id,
+                action: "task_reopened",
+                summary: "Reopened \"${after.content}\"",
+                before_json: std.json.encode<TaskView>(before),
+                after_json: std.json.encode<TaskView>(after),
+                ts,
+            },
+        )?
+        after
     }
 
     fn reorder_tasks(ids: [i64]) fails { AppError } {
         let pos: i64 = 10
         let ts = now_ms()
+        let rev = bump_sync_rev()?
         for id in ids {
             try {
                 let _ = sql.exec(
-                    "UPDATE tasks SET sort_order = ?, updated_at = ? WHERE id = ?",
-                    [sql.int(pos), sql.int(ts), sql.int(id)],
+                    "UPDATE tasks SET sort_order = ?, updated_at = ?, rev = ? WHERE id = ?",
+                    [sql.int(pos), sql.int(ts), sql.int(rev), sql.int(id)],
                 )?
             } catch {
                 e => fail storage_err(e)
@@ -937,10 +1326,13 @@ CREATE INDEX IF NOT EXISTS idx_projects_external ON projects(external_id);
     }
 
     fn delete_task(id: i64) fails { AppError } {
+        let before = select_task_view(id)?
+        let ts = now_ms()
+        let rev = bump_sync_rev()?
         let affected = try {
             let _ = sql.exec("DELETE FROM task_labels WHERE task_id = ?", [sql.int(id)])?
             let _ = sql.exec("DELETE FROM comments WHERE task_id = ?", [sql.int(id)])?
-            let _ = sql.exec("UPDATE tasks SET parent_id = 0 WHERE parent_id = ?", [sql.int(id)])?
+            let _ = sql.exec("UPDATE tasks SET parent_id = 0, rev = ? WHERE parent_id = ?", [sql.int(rev), sql.int(id)])?
             sql.exec("DELETE FROM tasks WHERE id = ?", [sql.int(id)])?
         } catch {
             e => fail storage_err(e)
@@ -948,6 +1340,20 @@ CREATE INDEX IF NOT EXISTS idx_projects_external ON projects(external_id);
         if affected == 0 {
             fail .NotFound { entity: "task", id }
         }
+        record_tombstone(rev, "task", id, ts)?
+        record_activity(
+            ActivityRecord {
+                rev,
+                actor: "user",
+                entity: "task",
+                entity_id: id,
+                action: "task_deleted",
+                summary: "Deleted \"${before.content}\"",
+                before_json: std.json.encode<TaskView>(before),
+                after_json: "",
+                ts,
+            },
+        )?
     }
 
     fn list_comments(task_id: i64) -> Vec<Comment> fails { AppError } {
@@ -1186,11 +1592,395 @@ CREATE INDEX IF NOT EXISTS idx_projects_external ON projects(external_id);
             }
         }
 
+        let rev = bump_sync_rev()?
+        try {
+            let _ = sql.exec("UPDATE tasks SET rev = ? WHERE rev = 0", [sql.int(rev)])?
+        } catch {
+            e => fail storage_err(e)
+        }
+        record_activity(
+            ActivityRecord {
+                rev,
+                actor: "user",
+                entity: "import",
+                entity_id: 0,
+                action: "imported",
+                summary: "Imported $tasks_imported tasks, $projects_imported projects",
+                before_json: "",
+                after_json: "",
+                ts,
+            },
+        )?
         ImportSummary {
             projects_imported,
             sections_imported,
             labels_imported,
             tasks_imported,
         }
+    }
+
+    fn list_activity(limit: i64) -> Vec<ActivityEntry> fails { AppError } {
+        let lim = if limit <= 0 { 50 } else if limit > 200 { 200 } else { limit }
+        try {
+            sql.query_as<ActivityEntry>(
+                "SELECT id, rev, actor, entity, entity_id, action, summary, before_json, after_json, undone, created_at FROM activity_log ORDER BY id DESC LIMIT ?",
+                [sql.int(lim)],
+            )?
+        } catch {
+            e => fail storage_err(e)
+        }
+    }
+
+    fn tag_latest_activity(actor: str) fails { AppError } {
+        let clean = actor.trim()
+        if clean.is_empty() {
+            return
+        }
+        try {
+            let _ = sql.exec(
+                "UPDATE activity_log SET actor = ? WHERE id = (SELECT MAX(id) FROM activity_log)",
+                [sql.text(clean)],
+            )?
+        } catch {
+            e => fail storage_err(e)
+        }
+    }
+
+    fn undo_last(actor: str) -> UndoResult fails { AppError } {
+        let rows = try {
+            sql.query_as<ActivityEntry>(
+                "SELECT id, rev, actor, entity, entity_id, action, summary, before_json, after_json, undone, created_at FROM activity_log WHERE undone = 0 AND action IN ('task_created', 'task_updated', 'task_completed', 'task_reopened', 'task_deleted', 'project_created', 'project_updated', 'label_created', 'label_updated') ORDER BY id DESC LIMIT 1",
+                [],
+            )?
+        } catch {
+            e => fail storage_err(e)
+        }
+        if rows.is_empty() {
+            fail .InvalidInput { message: "nothing to undo" }
+        }
+        let entry = rows[0].clone()
+        let ts = now_ms()
+        let rev = bump_sync_rev()?
+        let who = if actor.trim().is_empty() { "user" } else { actor.trim() }
+
+        match entry.action {
+            "task_created" => {
+                try {
+                    let _ = sql.exec("DELETE FROM task_labels WHERE task_id = ?", [sql.int(entry.entity_id)])?
+                    let _ = sql.exec("DELETE FROM comments WHERE task_id = ?", [sql.int(entry.entity_id)])?
+                    let _ = sql.exec("UPDATE tasks SET parent_id = 0, rev = ? WHERE parent_id = ?", [sql.int(rev), sql.int(entry.entity_id)])?
+                    let _ = sql.exec("DELETE FROM tasks WHERE id = ?", [sql.int(entry.entity_id)])?
+                } catch {
+                    e => fail storage_err(e)
+                }
+                record_tombstone(rev, "task", entry.entity_id, ts)?
+            }
+            "task_updated" | "task_completed" | "task_reopened" => {
+                let prev = std.json.decode<TaskView>(entry.before_json) catch {
+                    std.json.Bad { .. } => fail .Storage { message: "corrupt undo snapshot for task ${entry.entity_id}" }
+                }
+                let rec_i: i64 = if prev.is_recurring { 1 } else { 0 }
+                let comp_i: i64 = if prev.completed { 1 } else { 0 }
+                try {
+                    let _ = sql.exec(
+                        "UPDATE tasks SET project_id = ?, section_id = ?, parent_id = ?, content = ?, description = ?, priority = ?, due_date = ?, due_string = ?, is_recurring = ?, deadline = ?, completed = ?, completed_at = ?, sort_order = ?, updated_at = ?, rev = ? WHERE id = ?",
+                        [
+                            sql.int(prev.project_id),
+                            sql.int(prev.section_id),
+                            sql.int(prev.parent_id),
+                            sql.text(prev.content),
+                            sql.text(prev.description),
+                            sql.int(prev.priority),
+                            sql.text(prev.due_date),
+                            sql.text(prev.due_string),
+                            sql.int(rec_i),
+                            sql.text(prev.deadline),
+                            sql.int(comp_i),
+                            sql.int(prev.completed_at),
+                            sql.int(prev.sort_order),
+                            sql.int(ts),
+                            sql.int(rev),
+                            sql.int(entry.entity_id),
+                        ],
+                    )?
+                } catch {
+                    e => fail storage_err(e)
+                }
+                set_task_labels(entry.entity_id, prev.labels.view_of())?
+            }
+            "task_deleted" => {
+                let prev = std.json.decode<TaskView>(entry.before_json) catch {
+                    std.json.Bad { .. } => fail .Storage { message: "corrupt undo snapshot for deleted task ${entry.entity_id}" }
+                }
+                let rec_i: i64 = if prev.is_recurring { 1 } else { 0 }
+                let comp_i: i64 = if prev.completed { 1 } else { 0 }
+                try {
+                    let _ = sql.exec(
+                        "INSERT OR REPLACE INTO tasks(id, project_id, section_id, parent_id, content, description, priority, due_date, due_string, is_recurring, deadline, completed, completed_at, sort_order, external_id, created_at, updated_at, rev) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?)",
+                        [
+                            sql.int(prev.id),
+                            sql.int(prev.project_id),
+                            sql.int(prev.section_id),
+                            sql.int(prev.parent_id),
+                            sql.text(prev.content),
+                            sql.text(prev.description),
+                            sql.int(prev.priority),
+                            sql.text(prev.due_date),
+                            sql.text(prev.due_string),
+                            sql.int(rec_i),
+                            sql.text(prev.deadline),
+                            sql.int(comp_i),
+                            sql.int(prev.completed_at),
+                            sql.int(prev.sort_order),
+                            sql.int(prev.created_at),
+                            sql.int(ts),
+                            sql.int(rev),
+                        ],
+                    )?
+                } catch {
+                    e => fail storage_err(e)
+                }
+                set_task_labels(prev.id, prev.labels.view_of())?
+            }
+            "project_created" => {
+                let inbox_id = ensure_inbox()?
+                try {
+                    let _ = sql.exec("UPDATE tasks SET project_id = ?, section_id = 0, rev = ? WHERE project_id = ?", [sql.int(inbox_id), sql.int(rev), sql.int(entry.entity_id)])?
+                    let _ = sql.exec("DELETE FROM sections WHERE project_id = ?", [sql.int(entry.entity_id)])?
+                    let _ = sql.exec("DELETE FROM projects WHERE id = ? AND is_inbox = 0", [sql.int(entry.entity_id)])?
+                } catch {
+                    e => fail storage_err(e)
+                }
+                record_tombstone(rev, "project", entry.entity_id, ts)?
+            }
+            "project_updated" => {
+                let prev = std.json.decode<ProjectView>(entry.before_json) catch {
+                    std.json.Bad { .. } => fail .Storage { message: "corrupt undo snapshot for project ${entry.entity_id}" }
+                }
+                let fav_i: i64 = if prev.is_favorite { 1 } else { 0 }
+                try {
+                    let _ = sql.exec(
+                        "UPDATE projects SET name = ?, color = ?, is_favorite = ? WHERE id = ?",
+                        [sql.text(prev.name), sql.text(prev.color), sql.int(fav_i), sql.int(entry.entity_id)],
+                    )?
+                } catch {
+                    e => fail storage_err(e)
+                }
+            }
+            "label_created" => {
+                let lbl_rows = try {
+                    sql.query_as<Label>("SELECT id, name, color, is_favorite, external_id FROM labels WHERE id = ?", [sql.int(entry.entity_id)])?
+                } catch {
+                    e => fail storage_err(e)
+                }
+                if !lbl_rows.is_empty() {
+                    let lname = lbl_rows[0].name.clone()
+                    try {
+                        let _ = sql.exec("DELETE FROM task_labels WHERE label_name = ?", [sql.text(lname)])?
+                        let _ = sql.exec("DELETE FROM labels WHERE id = ?", [sql.int(entry.entity_id)])?
+                    } catch {
+                        e => fail storage_err(e)
+                    }
+                }
+                record_tombstone(rev, "label", entry.entity_id, ts)?
+            }
+            "label_updated" => {
+                let prev = std.json.decode<Label>(entry.before_json) catch {
+                    std.json.Bad { .. } => fail .Storage { message: "corrupt undo snapshot for label ${entry.entity_id}" }
+                }
+                let cur_rows = try {
+                    sql.query_as<Label>("SELECT id, name, color, is_favorite, external_id FROM labels WHERE id = ?", [sql.int(entry.entity_id)])?
+                } catch {
+                    e => fail storage_err(e)
+                }
+                try {
+                    let _ = sql.exec(
+                        "UPDATE labels SET name = ?, color = ?, is_favorite = ? WHERE id = ?",
+                        [sql.text(prev.name), sql.text(prev.color), sql.int(prev.is_favorite), sql.int(entry.entity_id)],
+                    )?
+                    if !cur_rows.is_empty() && cur_rows[0].name != prev.name {
+                        let _ = sql.exec(
+                            "UPDATE task_labels SET label_name = ? WHERE label_name = ?",
+                            [sql.text(prev.name), sql.text(cur_rows[0].name)],
+                        )?
+                    }
+                } catch {
+                    e => fail storage_err(e)
+                }
+            }
+            _ => fail .InvalidInput { message: "cannot undo action: ${entry.action}" }
+        }
+
+        try {
+            let _ = sql.exec("UPDATE activity_log SET undone = 1 WHERE id = ?", [sql.int(entry.id)])?
+        } catch {
+            e => fail storage_err(e)
+        }
+        record_activity(
+            ActivityRecord {
+                rev,
+                actor: who,
+                entity: entry.entity.clone(),
+                entity_id: entry.entity_id,
+                action: "undo",
+                summary: "Undid: ${entry.summary}",
+                before_json: "",
+                after_json: "",
+                ts,
+            },
+        )?
+        UndoResult {
+            undone_id: entry.id,
+            action: entry.action,
+            entity: entry.entity,
+            entity_id: entry.entity_id,
+            summary: entry.summary,
+            sync_rev: rev,
+        }
+    }
+
+    fn stats() -> StatsSummary fails { AppError } {
+        let all = try {
+            sql.query_as<CompletionEntry>(
+                "SELECT id, task_id, content, due_date, completed_at FROM task_completions ORDER BY completed_at DESC, id DESC",
+                [],
+            )?
+        } catch {
+            e => fail storage_err(e)
+        }
+        let today = today_date()
+        let today_s = std.time.format_date(today)
+        let cutoff_7d = now_ms() - 7 * 86_400_000
+        let total_completed: i64 = all.len().to_i64()
+        let completed_today: i64 = 0
+        let completed_7d: i64 = 0
+        let day_set: Set<str> = Set.new()
+        let recent: Vec<CompletionEntry> = []
+        for c in all {
+            let d = date_iso_from_ms(c.completed_at)
+            day_set.insert(d.clone())
+            if d == today_s {
+                completed_today += 1
+            }
+            if c.completed_at >= cutoff_7d {
+                completed_7d += 1
+            }
+            if recent.len() < 20u64 {
+                recent.push(c.clone())
+            }
+        }
+        let streak: i64 = 0
+        let cursor = if day_set.contains(today_s) {
+            today
+        } else {
+            std.time.add_days(today, -1)
+        }
+        let days_checked: i64 = 0
+        while days_checked < 3650 {
+            let ds = std.time.format_date(cursor)
+            if day_set.contains(ds) {
+                streak += 1
+                cursor = std.time.add_days(cursor, -1)
+                days_checked += 1
+            } else {
+                break
+            }
+        }
+        StatsSummary {
+            total_completed,
+            completed_today,
+            completed_7d,
+            current_streak_days: streak,
+            recent_completions: move recent,
+        }
+    }
+
+    fn export_json() -> ExportPayload fails { AppError } {
+        let rev = current_sync_rev()?
+        let projects = load_project_views()?
+        let sections = try {
+            sql.query_as<Section>(
+                "SELECT id, project_id, name, sort_order, external_id FROM sections ORDER BY sort_order ASC, id ASC",
+                [],
+            )?
+        } catch {
+            e => fail storage_err(e)
+        }
+        let labels = try {
+            sql.query_as<Label>(
+                "SELECT id, name, color, is_favorite, external_id FROM labels ORDER BY name ASC",
+                [],
+            )?
+        } catch {
+            e => fail storage_err(e)
+        }
+        let tasks = load_all_task_views()?
+        let comments = try {
+            sql.query_as<Comment>(
+                "SELECT id, task_id, content, created_at FROM comments ORDER BY id ASC",
+                [],
+            )?
+        } catch {
+            e => fail storage_err(e)
+        }
+        let completions = try {
+            sql.query_as<CompletionEntry>(
+                "SELECT id, task_id, content, due_date, completed_at FROM task_completions ORDER BY completed_at DESC",
+                [],
+            )?
+        } catch {
+            e => fail storage_err(e)
+        }
+        ExportPayload {
+            version: "0.3.1",
+            exported_at: now_ms(),
+            sync_rev: rev,
+            projects: move projects,
+            sections: move sections,
+            labels: move labels,
+            tasks: move tasks,
+            comments: move comments,
+            completions: move completions,
+        }
+    }
+
+    fn export_markdown() -> str fails { AppError } {
+        let projects = load_project_views()?
+        let tasks = load_all_task_views()?
+        let today = today_iso()
+        let out = "# Bloodist Export ($today)\n\n"
+        for p in projects {
+            out.push("## ${p.name}\n\n")
+            let any = false
+            for t in tasks {
+                if t.project_id != p.id || t.parent_id != 0 {
+                    continue
+                }
+                any = true
+                let box = if t.completed { "[x]" } else { "[ ]" }
+                out.push("- $box ${t.content}")
+                if t.priority > 1 {
+                    out.push(" (${t.priority_code})")
+                }
+                if !t.due_date.is_empty() {
+                    out.push(" [due: ${t.due_date}]")
+                }
+                for l in t.labels {
+                    out.push(" @$l")
+                }
+                out.push("\n")
+                for sub in tasks {
+                    if sub.parent_id == t.id {
+                        let sbox = if sub.completed { "[x]" } else { "[ ]" }
+                        out.push("  - $sbox ${sub.content}\n")
+                    }
+                }
+            }
+            if !any {
+                out.push("_(no tasks)_\n")
+            }
+            out.push("\n")
+        }
+        out
     }
 }

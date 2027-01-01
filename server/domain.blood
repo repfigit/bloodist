@@ -47,6 +47,22 @@ pub fn validate_optional_date(field: str, raw: str) -> str fails { AppError } {
     date_part
 }
 
+/// Constant-time string comparison to avoid timing side-channels on bearer tokens.
+pub fn constant_time_eq(a: str, b: str) -> bool {
+    let la = a.len()
+    let lb = b.len()
+    let max_len = if la > lb { la } else { lb }
+    let diff: u8 = if la == lb { 0u8 } else { 1u8 }
+    let i: u64 = 0u64
+    while i < max_len {
+        let ba: u8 = if i < la { a.byte(i) } else { 0u8 }
+        let bb: u8 = if i < lb { b.byte(i) } else { 0u8 }
+        diff = diff | (ba ^ bb)
+        i += 1u64
+    }
+    diff == 0u8
+}
+
 @derive(Eq, Show)
 pub enum AppError {
     InvalidInput { message: str }
@@ -157,15 +173,83 @@ pub struct ViewCounts {
     pub total_open: i64
 }
 
+@derive(std.Json, sql.Row, Eq, Show)
+pub struct Tombstone {
+    pub id: i64
+    pub rev: i64
+    pub entity: str
+    pub entity_id: i64
+    pub deleted_at: i64
+}
+
+@derive(std.Json, sql.Row, Eq, Show)
+pub struct ActivityEntry {
+    pub id: i64
+    pub rev: i64
+    pub actor: str
+    pub entity: str
+    pub entity_id: i64
+    pub action: str
+    pub summary: str
+    pub before_json: str
+    pub after_json: str
+    pub undone: i64
+    pub created_at: i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct UndoResult {
+    pub undone_id: i64
+    pub action: str
+    pub entity: str
+    pub entity_id: i64
+    pub summary: str
+    pub sync_rev: i64
+}
+
+@derive(std.Json, sql.Row, Eq, Show)
+pub struct CompletionEntry {
+    pub id: i64
+    pub task_id: i64
+    pub content: str
+    pub due_date: str
+    pub completed_at: i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct StatsSummary {
+    pub total_completed: i64
+    pub completed_today: i64
+    pub completed_7d: i64
+    pub current_streak_days: i64
+    pub recent_completions: Vec<CompletionEntry>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ExportPayload {
+    pub version: str
+    pub exported_at: i64
+    pub sync_rev: i64
+    pub projects: Vec<ProjectView>
+    pub sections: Vec<Section>
+    pub labels: Vec<Label>
+    pub tasks: Vec<TaskView>
+    pub comments: Vec<Comment>
+    pub completions: Vec<CompletionEntry>
+}
+
 @derive(std.Json, Eq, Show)
 pub struct SyncSnapshot {
     pub today: str
     pub server_time_ms: i64
+    pub sync_rev: i64
+    pub is_delta: bool
     pub counts: ViewCounts
     pub projects: Vec<ProjectView>
     pub sections: Vec<Section>
     pub labels: Vec<Label>
     pub tasks: Vec<TaskView>
+    pub tombstones: Vec<Tombstone>
 }
 
 @derive(std.Json, Eq, Show)

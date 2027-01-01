@@ -232,3 +232,185 @@ test "mcp endpoint and scoped agent tokens enforce permissions" {
         assert full_del.body_text()?.contains("\"isError\":false")
     }
 }
+
+test "constant_time_eq handles edge cases" {
+    assert constant_time_eq("", "")
+    assert constant_time_eq("secret-123", "secret-123")
+    assert !constant_time_eq("secret-123", "secret-124")
+    assert !constant_time_eq("secret", "secret-extra")
+    assert !constant_time_eq("secret-extra", "secret")
+    assert !constant_time_eq("", "x")
+}
+
+test "delta sync tracks monotonic sync_rev, since_rev filtering, and tombstones" {
+    provide {
+        std.sys.Clock.Fixed,
+        std.sys.Random.Fixed,
+        std.sys.MemFs,
+        sql.sqlite.Memory,
+        http.SseHub.Memory(http.SseHubConfig {}),
+        ApiAuth.Open,
+        TodoStore.Sqlite,
+        TodoExchange("", "", "", "", "", ""),
+    } {
+        TodoStore.init()?
+        let server = http.TestServer.new()?
+
+        let s0 = server.get("/api/sync").json<SyncSnapshot>()?
+        assert s0.sync_rev == 0 && !s0.is_delta && s0.tombstones.is_empty()
+
+        let t1 = server.post_json("/api/tasks", CreateTaskInput { content: "First task" }).json<TaskView>()?
+        let s1 = server.get("/api/sync").json<SyncSnapshot>()?
+        assert s1.sync_rev > s0.sync_rev
+        assert s1.tasks.len() == 1u64
+
+        let t2 = server.post_json("/api/tasks", CreateTaskInput { content: "Second task" }).json<TaskView>()?
+        let delta = server.get("/api/sync?since_rev=${s1.sync_rev}").json<SyncSnapshot>()?
+        assert delta.is_delta
+        assert delta.sync_rev > s1.sync_rev
+        assert delta.tasks.len() == 1u64 && delta.tasks[0].id == t2.id
+        assert delta.tombstones.is_empty()
+
+        let rev_before_del = delta.sync_rev
+        let del_res = server.call(http.TestReq.delete("/api/tasks/${t1.id}"))
+        assert del_res.status == 204u16
+
+        let delta2 = server.get("/api/sync?since_rev=$rev_before_del").json<SyncSnapshot>()?
+        assert delta2.is_delta
+        assert delta2.sync_rev > rev_before_del
+        assert delta2.tombstones.len() == 1u64
+        assert delta2.tombstones[0].entity == "task" && delta2.tombstones[0].entity_id == t1.id
+    }
+}
+
+test "activity log and undo reverse create, update, recurring complete, and delete" {
+    provide {
+        std.sys.Clock.Fixed,
+        std.sys.Random.Fixed,
+        std.sys.MemFs,
+        sql.sqlite.Memory,
+        http.SseHub.Memory(http.SseHubConfig {}),
+        ApiAuth.Open,
+        TodoStore.Sqlite,
+        TodoExchange("", "", "", "", "", ""),
+    } {
+        TodoStore.init()?
+        let server = http.TestServer.new()?
+
+        // Create recurring task with label
+        let created = server.post_json(
+            "/api/tasks",
+            CreateTaskInput {
+                content: "Weekly review",
+                due_date: .Some("2026-03-01"),
+                due_string: .Some("every week"),
+                is_recurring: .Some(true),
+                labels: ["ops"],
+            },
+        ).json<TaskView>()?
+
+        // Complete recurring task -> due_date advances
+        let comp = server.call(http.TestReq.post("/api/tasks/${created.id}/complete")).json<TaskView>()?
+        assert comp.due_date != "2026-03-01"
+
+        // Undo completion -> due_date restored to 2026-03-01
+        let u1 = server.call(http.TestReq.post("/api/undo"))
+        assert u1.status == 200u16
+        let after_u1 = server.get("/api/tasks/${created.id}").json<TaskView>()?
+        assert after_u1.due_date == "2026-03-01"
+
+        // Delete task -> gone (404)
+        let del = server.call(http.TestReq.delete("/api/tasks/${created.id}"))
+        assert del.status == 204u16
+        assert server.get("/api/tasks/${created.id}").status == 404u16
+
+        // Undo delete -> task & label fully restored with same ID
+        let u2 = server.call(http.TestReq.post("/api/undo"))
+        assert u2.status == 200u16
+        let restored = server.get("/api/tasks/${created.id}").json<TaskView>()?
+        assert restored.content == "Weekly review"
+        assert restored.labels.len() == 1u64 && restored.labels[0] == "ops"
+
+        // Activity log records all mutations + undo entries
+        let act = server.get("/api/activity?limit=20").json<Vec<ActivityEntry>>()?
+        assert act.len() >= 4u64
+    }
+}
+
+test "stats track completions and export emits json and markdown" {
+    provide {
+        std.sys.Clock.Fixed,
+        std.sys.Random.Fixed,
+        std.sys.MemFs,
+        sql.sqlite.Memory,
+        http.SseHub.Memory(http.SseHubConfig {}),
+        ApiAuth.Open,
+        TodoStore.Sqlite,
+        TodoExchange("", "", "", "", "", ""),
+    } {
+        TodoStore.init()?
+        let server = http.TestServer.new()?
+
+        let t = server.post_json(
+            "/api/tasks",
+            CreateTaskInput { content: "Ship Sprint 1", priority: .Some(4), labels: ["core"] },
+        ).json<TaskView>()?
+        let _ = server.call(http.TestReq.post("/api/tasks/${t.id}/complete"))
+
+        let st = server.get("/api/stats").json<StatsSummary>()?
+        assert st.total_completed == 1
+        assert st.recent_completions.len() == 1u64
+        assert st.recent_completions[0].content == "Ship Sprint 1"
+
+        let exp_json = server.get("/api/export?format=json").json<ExportPayload>()?
+        assert exp_json.tasks.len() == 1u64
+        assert exp_json.completions.len() == 1u64
+
+        let exp_md = server.get("/api/export?format=md")
+        assert exp_md.status == 200u16
+        let md_text = exp_md.body_text()?
+        assert md_text.contains("# Bloodist Export")
+        assert md_text.contains("- [x] Ship Sprint 1 (P1) @core")
+    }
+}
+
+test "auth hardening reports auth_required and protects sync, undo, export, and events" {
+    provide {
+        std.sys.Clock.Fixed,
+        std.sys.Random.Fixed,
+        std.sys.MemFs,
+        sql.sqlite.Memory,
+        http.SseHub.Memory(http.SseHubConfig {}),
+        ApiAuth.Tokens("full-secret", "agent-secret", "ro-secret"),
+        TodoStore.Sqlite,
+        TodoExchange("", "", "", "", "", ""),
+    } {
+        TodoStore.init()?
+        let server = http.TestServer.new()?
+
+        let health = server.get("/health").json<HealthStatus>()?
+        assert health.auth_required
+
+        // Unauthenticated API calls rejected
+        assert server.get("/api/sync").status == 401u16
+        assert server.get("/api/export").status == 401u16
+        assert server.call(http.TestReq.post("/api/undo")).status == 401u16
+
+        // ReadOnly token can read sync & export, blocked on undo
+        let ro_sync = server.call(http.TestReq.get("/api/sync").bearer("ro-secret"))
+        assert ro_sync.status == 200u16
+        let ro_undo = server.call(http.TestReq.post("/api/undo").bearer("ro-secret"))
+        assert ro_undo.status == 403u16
+
+        // Agent token with X-Bloodist-Actor header attributes activity
+        let ag_add = server.call(
+            http.TestReq.post("/api/tasks")
+                .bearer("agent-secret")
+                .header("X-Bloodist-Actor", "opencode-bot")
+                .body_json("{\"content\":\"Check backup\"}"),
+        )
+        assert ag_add.status == 201u16
+        let act = server.call(http.TestReq.get("/api/activity").bearer("full-secret")).json<Vec<ActivityEntry>>()?
+        assert !act.is_empty() && act[0].actor == "opencode-bot"
+    }
+}
