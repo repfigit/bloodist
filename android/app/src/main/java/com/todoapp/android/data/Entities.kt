@@ -58,6 +58,7 @@ data class PendingOpEntity(
     val path: String,
     val bodyJson: String,
     val localTaskId: Long = 0,
+    val origin: String = "",
     val createdAt: Long,
 )
 

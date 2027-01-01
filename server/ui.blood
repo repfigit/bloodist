@@ -1624,12 +1624,15 @@ pub fn index_html() -> str {
     });
 
     async function loadCalendarModal() {
+      const myGen = sessionGen;
       const inp = document.getElementById('cal-url');
       inp.value = '';
       try {
         const info = await api('/api/calendar/token');
+        if (myGen !== sessionGen) return;
         inp.value = window.location.origin + info.url;
       } catch (err) {
+        if (myGen !== sessionGen) return;
         inp.value = '';
         showToast(err.message || 'Calendar token requires full access');
       }
@@ -1648,7 +1651,9 @@ pub fn index_html() -> str {
     };
     document.getElementById('cal-rotate').onclick = async () => {
       if (!confirm('Rotate secret calendar URL? Existing calendar subscriptions will stop working until updated.')) return;
+      const myGen = sessionGen;
       const info = await api('/api/calendar/token/rotate', { method: 'POST' });
+      if (myGen !== sessionGen) return;
       document.getElementById('cal-url').value = window.location.origin + info.url;
       showToast('Rotated calendar feed secret');
     };
@@ -1703,6 +1708,7 @@ pub fn index_html() -> str {
     document.getElementById('webhooks-modal').onclick = (e) => { if (e.target.id === 'webhooks-modal') document.getElementById('webhooks-modal').classList.remove('open'); };
     document.getElementById('create-webhook-form').addEventListener('submit', async (e) => {
       e.preventDefault();
+      const myGen = sessionGen;
       const urlEl = document.getElementById('wh-new-url');
       const evEl = document.getElementById('wh-new-events');
       try {
@@ -1710,12 +1716,14 @@ pub fn index_html() -> str {
           method: 'POST',
           body: JSON.stringify({ url: urlEl.value.trim(), events: evEl.value.trim() || '*' }),
         });
+        if (myGen !== sessionGen) return;
         urlEl.value = '';
         const secBox = document.getElementById('wh-created-secret');
         secBox.style.display = '';
         secBox.textContent = `Signing secret (save now, shown once): ${created.secret}`;
         await renderWebhooksModal();
       } catch (err) {
+        if (myGen !== sessionGen) return;
         showToast(err.message || 'Invalid webhook');
       }
     });
@@ -1745,7 +1753,7 @@ pub fn index_html() -> str {
         const el = document.getElementById(id);
         if (el) el.textContent = '';
       }
-      for (const id of ['cal-url', 'ed-content', 'ed-desc', 'ed-due', 'ed-time', 'ed-dur', 'ed-deadline', 'ed-recur', 'ed-labels', 'new-subtask', 'new-comment', 'qa-content']) {
+      for (const id of ['cal-url', 'ed-content', 'ed-desc', 'ed-due', 'ed-time', 'ed-dur', 'ed-deadline', 'ed-recur', 'ed-labels', 'new-subtask', 'new-comment', 'qa-content', 'wh-new-url', 'wh-new-events']) {
         const el = document.getElementById(id);
         if (el) el.value = '';
       }

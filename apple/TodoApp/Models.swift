@@ -203,6 +203,7 @@ struct PendingOp: Codable, Identifiable {
     var bodyJson: String
     let localTaskId: Int64
     let createdAt: Int64
+    var origin: String? = nil
 }
 
 struct LocalCache: Codable {

@@ -30,19 +30,16 @@ class TodoRepository(context: Context) {
         prefs.getString("api_key", "") ?: ""
 
     suspend fun saveSettings(url: String, key: String) {
-        val newUrl = url.trim().trimEnd('/')
-        val newKey = key.trim()
-        val serverChanged = newUrl != serverUrl()
-        prefs.edit()
-            .putString("server_url", newUrl)
-            .putString("api_key", newKey)
-            .apply()
-        if (serverChanged) {
-            // Clear outbox/cache only when switching servers (preserve offline work on same-server key rotation)
-            syncMutex.withLock {
-                for (op in dao.getPendingOps()) {
-                    dao.removeOp(op.opId)
-                }
+        syncMutex.withLock {
+            val newUrl = url.trim().trimEnd('/')
+            val newKey = key.trim()
+            val serverChanged = newUrl != serverUrl()
+            prefs.edit()
+                .putString("server_url", newUrl)
+                .putString("api_key", newKey)
+                .apply()
+            if (serverChanged) {
+                // Keep other servers' pending ops quarantined by origin; only clear active display snapshot
                 dao.replaceSnapshot(emptyList(), emptyList(), emptyList())
             }
         }
@@ -59,8 +56,9 @@ class TodoRepository(context: Context) {
 
     suspend fun sync(fromWorker: Boolean = false): Result<String> = syncMutex.withLock {
         runCatching {
-            // 1. Replay every queued offline mutation in strict FIFO order
-            val pending = dao.getPendingOps()
+            // 1. Replay queued offline mutations belonging to the active server origin in strict FIFO order
+            val curOrigin = serverUrl()
+            val pending = dao.getPendingOps().filter { it.origin.isEmpty() || it.origin == curOrigin }
             for (op in pending) {
                 try {
                     api.executeRaw(op.method, op.path, op.bodyJson)
@@ -68,11 +66,11 @@ class TodoRepository(context: Context) {
                 } catch (e: kotlinx.coroutines.CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    // Drop terminal 403/404; preserve pending ops on 401 so credential rotation never loses offline work
-                    if (e.message?.contains("HTTP 404") == true || e.message?.contains("HTTP 403") == true) {
+                    // Drop 404 (already deleted); preserve pending ops on 401/403/5xx so offline work is never silently lost
+                    if (e.message?.contains("HTTP 404") == true) {
                         dao.removeOp(op.opId)
                     } else {
-                        if (!fromWorker) {
+                        if (!fromWorker && !isTerminalAuthError(e)) {
                             SyncWorker.enqueueOnConnect(appContext)
                         }
                         throw e
@@ -202,10 +200,12 @@ class TodoRepository(context: Context) {
         TodoWidgetProvider.requestUpdate(appContext)
 
         if (task.id < 0) {
-            // Completed an offline-created task before sync: remove it locally & cancel creation
-            if (!task.completed) {
-                dao.deleteTask(task.id)
-                dao.removeOpsForLocalTask(task.id)
+            // Preserve offline-created task and patch its queued POST /api/tasks payload with completed state
+            val nextCompleted = !task.completed
+            val existing = dao.getPendingOps().firstOrNull { it.localTaskId == task.id && it.method == "POST" && it.path == "/api/tasks" }
+            if (existing != null) {
+                val obj = org.json.JSONObject(existing.bodyJson).apply { put("completed", nextCompleted) }
+                dao.updatePendingCreatePayload(task.id, obj.toString())
             }
             return@runCatching
         }
@@ -220,6 +220,7 @@ class TodoRepository(context: Context) {
                     method = "POST",
                     path = "/api/tasks/${task.id}/$action",
                     bodyJson = "{}",
+                    origin = serverUrl(),
                     createdAt = System.currentTimeMillis(),
                 ),
             )
@@ -249,6 +250,7 @@ class TodoRepository(context: Context) {
                     method = "DELETE",
                     path = "/api/tasks/${task.id}",
                     bodyJson = "",
+                    origin = serverUrl(),
                     createdAt = System.currentTimeMillis(),
                 ),
             )

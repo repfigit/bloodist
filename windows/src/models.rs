@@ -157,6 +157,8 @@ pub struct PendingOp {
     pub body_json: String,
     #[serde(default)]
     pub local_task_id: i64,
+    #[serde(default)]
+    pub origin: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

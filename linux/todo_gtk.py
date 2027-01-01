@@ -114,10 +114,14 @@ class OfflineDB:
                     path TEXT NOT NULL,
                     body_json TEXT NOT NULL,
                     local_task_id INTEGER NOT NULL DEFAULT 0,
+                    origin TEXT NOT NULL DEFAULT '',
                     created_at INTEGER NOT NULL
                 );
                 """
             )
+            cols = {r[1] for r in con.execute("PRAGMA table_info(pending_ops)").fetchall()}
+            if "origin" not in cols:
+                con.execute("ALTER TABLE pending_ops ADD COLUMN origin TEXT NOT NULL DEFAULT ''")
 
     def _conn(self) -> sqlite3.Connection:
         return sqlite3.connect(self.path, timeout=15)
@@ -144,16 +148,21 @@ class OfflineDB:
                 (json.dumps(snap),),
             )
 
-    def enqueue(self, method: str, path: str, body: dict | None, local_task_id: int = 0) -> None:
+    def enqueue(self, method: str, path: str, body: dict | None, local_task_id: int = 0, origin: str = "") -> None:
         body_json = json.dumps(body) if body is not None else ""
         with self.lock, self._conn() as con:
             con.execute(
-                "INSERT INTO pending_ops(method, path, body_json, local_task_id, created_at) VALUES(?, ?, ?, ?, ?)",
-                (method, path, body_json, local_task_id, int(time.time() * 1000)),
+                "INSERT INTO pending_ops(method, path, body_json, local_task_id, origin, created_at) VALUES(?, ?, ?, ?, ?, ?)",
+                (method, path, body_json, local_task_id, origin, int(time.time() * 1000)),
             )
 
-    def pending_ops(self) -> list:
+    def pending_ops(self, origin: str | None = None) -> list:
         with self.lock, self._conn() as con:
+            if origin is not None:
+                return con.execute(
+                    "SELECT op_id, method, path, body_json, local_task_id FROM pending_ops WHERE origin = '' OR origin = ? ORDER BY op_id ASC",
+                    (origin,),
+                ).fetchall()
             return con.execute(
                 "SELECT op_id, method, path, body_json, local_task_id FROM pending_ops ORDER BY op_id ASC"
             ).fetchall()
@@ -968,16 +977,10 @@ class TodoWindow(Adw.ApplicationWindow):
             # Preserve offline-created task and mark its queued creation payload completed=true/false
             for op_id, method, path, body_json, local_id in self.db.pending_ops():
                 if local_id == tid and method == "POST" and path == "/api/tasks" and body_json:
-                    try:
-                        payload = json.loads(body_json)
-                        payload["completed"] = (action == "complete")
-                        self.db.conn.execute(
-                            "UPDATE pending_ops SET body_json = ? WHERE id = ?",
-                            (json.dumps(payload), op_id),
-                        )
-                        self.db.conn.commit()
-                    except Exception:
-                        pass
+                    payload = json.loads(body_json)
+                    payload["completed"] = (action == "complete")
+                    self.db.update_local_create(tid, payload)
+                    break
             self.db.save_snapshot(self.snap)
             self._render_all()
             return
@@ -1014,7 +1017,7 @@ class TodoWindow(Adw.ApplicationWindow):
                     GLib.idle_add(self._show_toast, f"Delete denied (HTTP {he.code})")
                     self._sync_bg()
                 else:
-                    self.db.enqueue("DELETE", f"/api/tasks/{tid}", None)
+                    self.db.enqueue("DELETE", f"/api/tasks/{tid}", None, origin=self.cfg.get("server_url", "").strip().rstrip("/"))
                     GLib.idle_add(self._render_status)
             except Exception:
                 self.db.enqueue("DELETE", f"/api/tasks/{tid}", None)
@@ -1632,17 +1635,16 @@ class TodoWindow(Adw.ApplicationWindow):
         def on_save(*_):
             new_url = url_e.get_text().strip().rstrip("/")
             new_key = key_e.get_text().strip()
-            server_changed = new_url != self.cfg.get("server_url", "").strip().rstrip("/")
-            self.cfg["server_url"] = new_url
-            self.cfg["api_key"] = new_key
-            save_config(self.cfg)
-            if server_changed:
-                # Clear outbox/cache only when switching servers (preserve offline work on same-server key rotation)
-                with self.sync_lock:
-                    for op_id, *_ in self.db.pending_ops():
-                        self.db.remove_op(op_id)
+            with self.sync_lock:
+                server_changed = new_url != self.cfg.get("server_url", "").strip().rstrip("/")
+                self.cfg["server_url"] = new_url
+                self.cfg["api_key"] = new_key
+                save_config(self.cfg)
+                if server_changed:
+                    # Keep other servers' pending ops quarantined by origin; only reset active view snapshot
                     self.snap = {"today": date.today().isoformat(), "projects": [], "labels": [], "tasks": []}
                     self.db.save_snapshot(self.snap)
+            if server_changed:
                 self._render_all()
             fb.set_text("Testing connection…")
 
@@ -1676,15 +1678,16 @@ class TodoWindow(Adw.ApplicationWindow):
         try:
             while True:
                 self._resync_needed = False
-                for op_id, method, path, body_json, _ in self.db.pending_ops():
+                cur_origin = self.cfg.get("server_url", "").strip().rstrip("/")
+                for op_id, method, path, body_json, _ in self.db.pending_ops(origin=cur_origin):
                     try:
                         self.client.request(method, path, body_json if body_json else None)
                         self.db.remove_op(op_id)
                     except urllib.error.HTTPError as he:
-                        if he.code in (403, 404):
+                        if he.code == 404:
                             self.db.remove_op(op_id)
                         else:
-                            # Preserve pending ops on 401/5xx so user can rotate credentials without data loss
+                            # Preserve pending ops on 401/403/5xx so user never loses offline work
                             raise
                 snap = self.client.request("GET", "/api/sync")
                 if isinstance(snap, dict):

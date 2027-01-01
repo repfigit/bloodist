@@ -34,8 +34,8 @@ final class TodoStore: ObservableObject {
     }
 
     private func clearOfflineStateForIdentityChange() {
-        pendingOps.removeAll()
-        pendingCount = 0
+        syncGen += 1
+        // Keep other servers' pendingOps quarantined by origin; only clear active display snapshot
         projects = []
         labels = []
         tasks = []
@@ -50,6 +50,7 @@ final class TodoStore: ObservableObject {
     private let monitorQueue = DispatchQueue(label: "todo.network.monitor")
     private var syncInFlight = false
     private var needsResync = false
+    private var syncGen = 0
 
     init() {
         let defaultURL = "http://127.0.0.1:8095"
@@ -179,20 +180,26 @@ final class TodoStore: ObservableObject {
 
         repeat {
             needsResync = false
+            let myGen = syncGen
+            let curOrigin = serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
             do {
-                // 1. Flush queued offline mutations FIFO
-                while let op = pendingOps.first {
+                // 1. Flush queued offline mutations belonging to the active server origin FIFO
+                let matching = pendingOps.filter { ($0.origin ?? "").isEmpty || $0.origin == curOrigin }
+                for op in matching {
+                    if myGen != syncGen { break }
                     do {
                         _ = try await api.executeRaw(method: op.method, path: op.path, bodyJson: op.bodyJson)
-                        pendingOps.removeFirst()
+                        pendingOps.removeAll { $0.id == op.id }
                         persistCache()
-                    } catch ApiError.httpStatus(let code, _) where code == 403 || code == 404 {
-                        if !pendingOps.isEmpty { pendingOps.removeFirst() }
+                    } catch ApiError.httpStatus(404, _) {
+                        pendingOps.removeAll { $0.id == op.id }
                         persistCache()
                     }
                 }
+                if myGen != syncGen { continue }
                 // 2. Pull authoritative server snapshot
                 let snap = try await api.fetchSync()
+                if myGen != syncGen { continue }
                 self.today = snap.today
                 self.projects = snap.projects
                 self.labels = snap.labels
@@ -337,9 +344,16 @@ final class TodoStore: ObservableObject {
             persistCache()
         }
         if task.id < 0 {
-            if !task.completed {
-                tasks.removeAll { $0.id == task.id }
-                pendingOps.removeAll { $0.localTaskId == task.id }
+            // Preserve offline-created task and patch its queued POST /api/tasks payload with completed state
+            let nextCompleted = !task.completed
+            if let idx = pendingOps.firstIndex(where: { $0.localTaskId == task.id && $0.method == "POST" && $0.path == "/api/tasks" }),
+               let data = pendingOps[idx].bodyJson.data(using: .utf8),
+               var obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+                obj["completed"] = nextCompleted
+                if let patched = try? JSONSerialization.data(withJSONObject: obj),
+                   let str = String(data: patched, encoding: .utf8) {
+                    pendingOps[idx].bodyJson = str
+                }
                 persistCache()
             }
             return

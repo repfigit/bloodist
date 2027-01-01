@@ -47,6 +47,7 @@ fn add_days_iso(base_iso: &str, offset: i64) -> String {
 struct SharedState {
     config: AppConfig,
     cache: LocalCache,
+    identity_gen: u64,
     sse_live: bool,
     syncing: bool,
     resync_needed: bool,
@@ -151,6 +152,7 @@ impl TodoWindowsApp {
         let shared = Arc::new(Mutex::new(SharedState {
             config,
             cache,
+            identity_gen: 0,
             sse_live: false,
             syncing: false,
             resync_needed: false,
@@ -490,6 +492,7 @@ impl TodoWindowsApp {
                         path: "/api/tasks".to_string(),
                         body_json: body,
                         local_task_id: temp_id,
+                        origin: cfg.server_url.trim().trim_end_matches('/').to_string(),
                     });
                     disk.save_cache(&st.cache);
                     ctx.request_repaint();
@@ -557,6 +560,7 @@ impl TodoWindowsApp {
                         path,
                         body_json: body,
                         local_task_id: 0,
+                        origin: cfg.server_url.trim().trim_end_matches('/').to_string(),
                     });
                     disk.save_cache(&st.cache);
                     ctx.request_repaint();
@@ -571,9 +575,23 @@ impl TodoWindowsApp {
         {
             let mut st = self.shared.lock().unwrap();
             if tid < 0 {
-                if !task.completed {
-                    st.cache.snapshot.tasks.retain(|t| t.id != tid);
-                    st.cache.pending_ops.retain(|op| op.local_task_id != tid);
+                // Preserve offline-created task and patch its queued POST /api/tasks payload with completed state
+                let next_completed = !task.completed;
+                if let Some(t) = st.cache.snapshot.tasks.iter_mut().find(|t| t.id == tid) {
+                    if !t.is_recurring {
+                        t.completed = next_completed;
+                    }
+                }
+                if let Some(op) = st
+                    .cache
+                    .pending_ops
+                    .iter_mut()
+                    .find(|op| op.local_task_id == tid && op.method == "POST" && op.path == "/api/tasks")
+                {
+                    if let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&op.body_json) {
+                        v["completed"] = json!(next_completed);
+                        op.body_json = v.to_string();
+                    }
                 }
                 self.disk.save_cache(&st.cache);
                 return;
@@ -601,6 +619,7 @@ impl TodoWindowsApp {
                         path,
                         body_json: "{}".to_string(),
                         local_task_id: 0,
+                        origin: cfg.server_url.trim().trim_end_matches('/').to_string(),
                     });
                     disk.save_cache(&st.cache);
                     ctx.request_repaint();
@@ -642,6 +661,7 @@ impl TodoWindowsApp {
                         path,
                         body_json: String::new(),
                         local_task_id: 0,
+                        origin: cfg.server_url.trim().trim_end_matches('/').to_string(),
                     });
                     disk.save_cache(&st.cache);
                     ctx.request_repaint();
@@ -680,6 +700,7 @@ impl TodoWindowsApp {
             path: "/api/projects".to_string(),
             body_json: body,
             local_task_id: 0,
+            origin: cfg.server_url.trim().trim_end_matches('/').to_string(),
         });
         self.disk.save_cache(&st.cache);
         temp_id
@@ -702,6 +723,7 @@ impl TodoWindowsApp {
                         path,
                         body_json: body,
                         local_task_id: 0,
+                        origin: cfg.server_url.trim().trim_end_matches('/').to_string(),
                     });
                     disk.save_cache(&st.cache);
                     ctx.request_repaint();
@@ -837,34 +859,48 @@ fn run_sync_bg(
     ctx.request_repaint();
 
     thread::spawn(move || loop {
-        let (cfg, pending) = {
+        let (cfg, gen, pending) = {
             let mut st = shared.lock().unwrap();
             st.resync_needed = false;
-            (st.config.clone(), st.cache.pending_ops.clone())
+            (st.config.clone(), st.identity_gen, st.cache.pending_ops.clone())
         };
+        let cur_origin = cfg.server_url.trim().trim_end_matches('/').to_string();
 
         let mut flush_err: Option<String> = None;
-        let mut completed = 0usize;
-        for op in &pending {
+        let mut completed_indices: Vec<usize> = Vec::new();
+        for (idx, op) in pending.iter().enumerate() {
+            if !op.origin.is_empty() && op.origin != cur_origin {
+                continue;
+            }
+            if shared.lock().unwrap().identity_gen != gen {
+                break;
+            }
             match api.request_raw(&cfg, &op.method, &op.path, &op.body_json) {
-                Ok(_) => completed += 1,
-                Err(e) if e.contains("HTTP 403") || e.contains("HTTP 404") => completed += 1,
+                Ok(_) => completed_indices.push(idx),
+                Err(e) if e.contains("HTTP 404") => completed_indices.push(idx),
                 Err(e) => {
                     flush_err = Some(e);
                     break;
                 }
             }
         }
-        if completed > 0 {
+        if !completed_indices.is_empty() {
             let mut st = shared.lock().unwrap();
-            let drop_n = completed.min(st.cache.pending_ops.len());
-            st.cache.pending_ops.drain(0..drop_n);
-            disk.save_cache(&st.cache);
+            if st.identity_gen == gen {
+                for &idx in completed_indices.iter().rev() {
+                    if idx < st.cache.pending_ops.len() {
+                        st.cache.pending_ops.remove(idx);
+                    }
+                }
+                disk.save_cache(&st.cache);
+            }
         }
 
         if let Some(err) = flush_err {
             let mut st = shared.lock().unwrap();
-            st.offline_msg = Some(format!("Offline ({})", err));
+            if st.identity_gen == gen {
+                st.offline_msg = Some(format!("Offline ({})", err));
+            }
             st.syncing = false;
             ctx.request_repaint();
             return;
@@ -873,9 +909,11 @@ fn run_sync_bg(
         match api.fetch_sync(&cfg) {
             Ok(snap) => {
                 let mut st = shared.lock().unwrap();
-                st.cache.snapshot = snap;
-                st.offline_msg = None;
-                disk.save_cache(&st.cache);
+                if st.identity_gen == gen {
+                    st.cache.snapshot = snap;
+                    st.offline_msg = None;
+                    disk.save_cache(&st.cache);
+                }
             }
             Err(err) => {
                 let mut st = shared.lock().unwrap();
@@ -2020,15 +2058,16 @@ impl eframe::App for TodoWindowsApp {
                             };
                             self.disk.save_config(&cfg);
                             {
-                                let mut st = self.shared.lock().unwrap();
-                                st.config = cfg.clone();
-                                if server_changed {
-                                    st.cache.pending_ops.clear();
-                                    st.cache.snapshot.tasks.clear();
-                                    st.cache.snapshot.projects.clear();
-                                    st.cache.snapshot.labels.clear();
-                                    self.disk.save_cache(&st.cache);
-                                }
+            let mut st = self.shared.lock().unwrap();
+            st.config = cfg.clone();
+            if server_changed {
+                st.identity_gen = st.identity_gen.wrapping_add(1);
+                // Keep other servers' pending_ops quarantined by origin; only clear active display snapshot
+                st.cache.snapshot.tasks.clear();
+                st.cache.snapshot.projects.clear();
+                st.cache.snapshot.labels.clear();
+                self.disk.save_cache(&st.cache);
+            }
                             }
                             match self.api.health(&cfg) {
                                 Ok(h) => {

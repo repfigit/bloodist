@@ -597,6 +597,9 @@ priv fn handle_api(req: http.Request) -> http.Response needs { TodoStore, http.S
         }
         ROUTE_TASKS_CREATE => {
             let idem_key = (req.header("idempotency-key") ?? "").trim()
+            if idem_key.len() > 96u64 {
+                return http.Response.error_json(400u16, "invalid_input", "Idempotency-Key must be 96 bytes or fewer")
+            }
             if !idem_key.is_empty() {
                 let cached = try { TodoStore.get_idempotent_response("create:$idem_key")? } catch {
                     e => return app_error_response(e)
@@ -672,6 +675,9 @@ priv fn handle_api(req: http.Request) -> http.Response needs { TodoStore, http.S
         }
         ROUTE_TASKS_COMPLETE => {
             let idem_key = (req.header("idempotency-key") ?? "").trim()
+            if idem_key.len() > 96u64 {
+                return http.Response.error_json(400u16, "invalid_input", "Idempotency-Key must be 96 bytes or fewer")
+            }
             try {
                 let id = parse_id_param(req)?
                 if !idem_key.is_empty() {
