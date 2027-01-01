@@ -24,7 +24,7 @@ from gi.repository import Adw, Gdk, Gio, GLib, Gtk  # noqa: E402
 
 
 APP_ID = "com.todoapp.linux"
-APP_VERSION = "0.4.2"
+APP_VERSION = "0.4.3"
 REPO_URL = "https://github.com/repfigit/bloodist"
 STAR_PROMPT_PERIOD_SECS = 14 * 24 * 60 * 60
 CONFIG_DIR = os.path.expanduser("~/.config/todo-app")

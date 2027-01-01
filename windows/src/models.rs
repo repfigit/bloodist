@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-pub const APP_VERSION: &str = "0.4.1";
+pub const APP_VERSION: &str = "0.4.3";
 pub const REPO_URL: &str = "https://github.com/repfigit/bloodist";
 pub const STAR_PROMPT_PERIOD_SECS: i64 = 14 * 24 * 60 * 60;
 
