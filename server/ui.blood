@@ -211,6 +211,15 @@ pub fn index_html() -> str {
     }
     .label-mgr-row input { flex: 1; background: var(--panel); border: 1px solid var(--border); color: var(--text); border-radius: 6px; padding: 6px 8px; font: inherit; font-size: 0.88rem; }
     .label-mgr-row select { background: var(--panel); border: 1px solid var(--border); color: var(--text); border-radius: 6px; padding: 6px 8px; font: inherit; font-size: 0.82rem; }
+    .kanban-board { display: flex; gap: 14px; overflow-x: auto; padding-bottom: 16px; align-items: flex-start; }
+    .kanban-col {
+      min-width: 280px; max-width: 310px; flex: 0 0 290px;
+      background: var(--sidebar); border: 1px solid var(--border); border-radius: 12px;
+      padding: 10px; display: grid; gap: 8px; transition: border-color 0.12s ease;
+    }
+    .kanban-col.drop-over { border-color: var(--accent); background: rgba(222,76,74,0.08); }
+    .kanban-col-head { display: flex; justify-content: space-between; align-items: center; gap: 6px; padding: 2px 4px 6px; border-bottom: 1px solid var(--border); font-weight: 700; font-size: 0.88rem; }
+    .content.wide { max-width: 100%; }
   </style>
 </head>
 <body>
@@ -244,8 +253,19 @@ pub fn index_html() -> str {
         </div>
       </div>
       <div id="label-nav"></div>
+
+      <div class="nav-section">
+        <span>Filters</span>
+        <div style="display:flex;gap:2px">
+          <button class="icon-btn" id="manage-filters-btn" title="Manage filters">⚙</button>
+          <button class="icon-btn" id="new-filter-btn" title="New filter">+</button>
+        </div>
+      </div>
+      <div id="filter-nav"></div>
+
       <div style="margin-top:auto;padding-top:14px;border-top:1px solid var(--border);display:grid;gap:4px">
         <button class="nav-btn" id="activity-btn"><span class="nav-left">🕒 <span class="nav-name">Activity &amp; Undo</span></span></button>
+        <button class="nav-btn" id="calendar-btn"><span class="nav-left">📆 <span class="nav-name">Calendar Feed (.ics)</span></span></button>
         <div style="display:flex;gap:6px;padding:4px 6px">
           <button class="mini-btn" style="flex:1" id="export-json-btn" title="Export JSON">Export JSON</button>
           <button class="mini-btn" style="flex:1" id="export-md-btn" title="Export Markdown">Export MD</button>
@@ -261,15 +281,17 @@ pub fn index_html() -> str {
           <h1 id="view-title">Inbox</h1>
         </div>
         <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          <button class="btn ghost" id="view-mode-btn" type="button" style="display:none" title="Toggle List / Kanban Board">▦ Board</button>
+          <button class="btn ghost" id="add-section-btn" type="button" style="display:none" title="Add section to project">+ Section</button>
           <button class="btn ghost" id="undo-btn" type="button" title="Undo last change (Ctrl+Z)">↶ Undo</button>
           <input class="search" id="search" type="search" placeholder="Search tasks…" />
         </div>
       </div>
 
-      <div class="content">
+      <div class="content" id="main-content">
         <form class="quick-add" id="quick-add-form">
           <div class="quick-row">
-            <input class="grow" id="qa-content" type="text" placeholder="Quick add: e.g. Pay rent tomorrow p1 #Finance @bills every month" required />
+            <input class="grow" id="qa-content" type="text" placeholder="Quick add: e.g. Dentist tomorrow at 2:30pm for 45m p2 #Health @errands" required />
             <button class="btn primary" type="submit">Add</button>
           </div>
           <div class="quick-row">
@@ -282,9 +304,11 @@ pub fn index_html() -> str {
               <option value="4">P1 Urgent</option>
             </select>
             <input type="date" id="qa-due" title="Due date" />
-            <input type="text" id="qa-recur" placeholder="Repeat (e.g. every week)" style="width:170px" />
+            <input type="time" id="qa-time" title="Due time" />
+            <input type="number" id="qa-dur" min="0" max="1440" placeholder="Mins" style="width:76px" title="Duration in minutes" />
+            <input type="text" id="qa-recur" placeholder="Repeat (e.g. every week)" style="width:160px" />
           </div>
-          <div class="hint">Supports Todoist syntax: <code>today</code>, <code>tomorrow</code>, <code>next mon</code>, <code>every day</code>, <code>every 1st Mar</code>, <code>p1</code>–<code>p4</code>, <code>#Project</code>, <code>@label</code>. Drag tasks to reorder.</div>
+          <div class="hint">Supports Todoist syntax: <code>today</code>, <code>tomorrow</code>, <code>at 2:30pm</code>, <code>for 45m</code>, <code>next mon</code>, <code>every day</code>, <code>p1</code>–<code>p4</code>, <code>#Project</code>, <code>@label</code>.</div>
         </form>
 
         <div id="task-container"></div>
@@ -322,7 +346,16 @@ pub fn index_html() -> str {
             <button class="mini-btn" type="button" onclick="setModalDue(null)">✕</button>
           </div>
         </div>
+        <div class="field"><label>Due Time &amp; Duration (mins)</label>
+          <div style="display:flex;gap:6px">
+            <input id="ed-time" type="time" style="flex:1" />
+            <input id="ed-dur" type="number" min="0" max="1440" placeholder="Mins" style="width:88px" />
+          </div>
+        </div>
+      </div>
+      <div class="grid-2">
         <div class="field"><label>Deadline</label><input id="ed-deadline" type="date" /></div>
+        <div class="field"><label>Section</label><select id="ed-section"><option value="0">No section</option></select></div>
       </div>
       <div class="grid-2">
         <div class="field"><label>Recurrence</label>
@@ -455,6 +488,53 @@ pub fn index_html() -> str {
     </div>
   </div>
 
+  <div class="modal-backdrop" id="filters-modal">
+    <div class="modal">
+      <h2>Saved Filters</h2>
+      <div class="hint">Syntax: <code>today</code>, <code>overdue</code>, <code>upcoming</code>, <code>no date</code>, <code>has time</code>, <code>7 days</code>, <code>p1</code>–<code>p4</code>, <code>#Project</code>, <code>@label</code>, <code>&amp;</code>, <code>|</code>, <code>!</code>, <code>(...)</code>.</div>
+      <form style="display:grid;gap:8px" id="create-filter-form">
+        <div class="quick-row">
+          <input class="grow" id="fm-new-name" type="text" placeholder="Filter name (e.g. Urgent Today)" required />
+          <select id="fm-new-color">
+            <option value="blue">Blue</option>
+            <option value="red">Red</option>
+            <option value="orange">Orange</option>
+            <option value="green">Green</option>
+            <option value="grape">Purple</option>
+            <option value="teal">Teal</option>
+          </select>
+        </div>
+        <div class="quick-row">
+          <input class="grow" id="fm-new-query" type="text" placeholder="Query (e.g. (today | overdue) &amp; p1)" required />
+          <button class="btn primary" type="submit">Add</button>
+        </div>
+      </form>
+      <div id="fm-list" style="display:grid;gap:8px"></div>
+      <div class="modal-actions">
+        <span></span>
+        <button class="btn ghost" type="button" id="fm-close">Done</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal-backdrop" id="calendar-modal">
+    <div class="modal" style="max-width:520px">
+      <h2>Live Calendar Feed (.ics)</h2>
+      <div class="hint">Subscribe to this secret URL in Apple Calendar, Google Calendar, or Thunderbird. Anyone with the URL can read scheduled open tasks; rotate anytime to revoke old links.</div>
+      <div class="field">
+        <label>Subscription URL</label>
+        <input id="cal-url" type="text" readonly />
+      </div>
+      <div class="modal-actions">
+        <button class="btn danger" type="button" id="cal-rotate">Rotate Secret URL</button>
+        <div style="display:flex;gap:8px">
+          <button class="btn ghost" type="button" id="cal-close">Done</button>
+          <button class="btn primary" type="button" id="cal-copy">Copy URL</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <script>
     const COLOR_MAP = {
       berry_red: '#b8255f', red: '#db4035', orange: '#ff9933', yellow: '#fad000',
@@ -466,6 +546,8 @@ pub fn index_html() -> str {
 
     let snap = null;
     let activeNav = { kind: 'view', value: 'inbox' };
+    let projectBoardMode = false;
+    let activeFilterTasks = null;
     let searchQuery = '';
     let editingTaskId = null;
     let dragState = null;
@@ -520,6 +602,15 @@ pub fn index_html() -> str {
         do {
           refreshQueued = false;
           snap = await api('/api/sync');
+          if (activeNav.kind === 'filter') {
+            const f = (snap.filters || []).find(x => x.id === activeNav.value);
+            if (f) {
+              activeFilterTasks = await api('/api/tasks/filter?q=' + encodeURIComponent(f.query));
+            } else {
+              activeNav = { kind: 'view', value: 'inbox' };
+              activeFilterTasks = null;
+            }
+          }
           renderSidebar();
           renderProjectSelects();
           renderMain();
@@ -601,8 +692,31 @@ pub fn index_html() -> str {
       lNav.querySelectorAll('button[data-label]').forEach(b => {
         b.onclick = () => { activeNav = { kind: 'label', value: b.dataset.label }; closeSidebarMobile(); renderSidebar(); renderMain(); };
       });
+
+      const fNav = document.getElementById('filter-nav');
+      fNav.innerHTML = (snap.filters || []).map(f => {
+        const active = activeNav.kind === 'filter' && activeNav.value === f.id;
+        const col = COLOR_MAP[f.color] || '#4073ff';
+        return `<button class="nav-btn ${active ? 'active' : ''}" data-filter="${f.id}">
+          <span class="nav-left"><span class="dot-color" style="background:${col}"></span><span class="nav-name">${esc(f.name)}</span></span>
+        </button>`;
+      }).join('');
+      fNav.querySelectorAll('button[data-filter]').forEach(b => {
+        b.onclick = async () => {
+          const fid = Number(b.dataset.filter);
+          const f = (snap.filters || []).find(x => x.id === fid);
+          if (!f) return;
+          activeNav = { kind: 'filter', value: fid };
+          closeSidebarMobile();
+          activeFilterTasks = await api('/api/tasks/filter?q=' + encodeURIComponent(f.query));
+          renderSidebar();
+          renderMain();
+        };
+      });
+
       if (document.getElementById('labels-modal').classList.contains('open')) renderLabelsManager();
       if (document.getElementById('projects-modal').classList.contains('open')) renderProjectsManager();
+      if (document.getElementById('filters-modal').classList.contains('open')) renderFiltersManager();
     }
 
     function renderProjectSelects() {
@@ -621,11 +735,27 @@ pub fn index_html() -> str {
       if (prevEd) edSel.value = prevEd;
     }
 
+    function renderSectionSelect(projectId, selectedSectionId) {
+      const sel = document.getElementById('ed-section');
+      if (!sel || !snap) return;
+      const secs = (snap.sections || []).filter(s => s.project_id === Number(projectId));
+      sel.innerHTML = '<option value="0">No section</option>' + secs.map(s => `<option value="${s.id}">${esc(s.name)}</option>`).join('');
+      sel.value = String(selectedSectionId || 0);
+    }
+
     function filteredTasks() {
       if (!snap) return [];
       const today = snap.today;
       const inboxId = inboxProject()?.id;
       const q = searchQuery.trim().toLowerCase();
+      if (activeNav.kind === 'filter') {
+        return (activeFilterTasks || []).filter(t => {
+          if (t.parent_id !== 0) return false;
+          if (!q) return true;
+          const hay = (t.content + ' ' + t.description + ' ' + (t.labels || []).join(' ')).toLowerCase();
+          return hay.includes(q);
+        });
+      }
       return snap.tasks.filter(t => {
         if (t.parent_id !== 0) return false; // subtasks render inside parent or detail
         if (q) {
@@ -656,7 +786,9 @@ pub fn index_html() -> str {
       if (t.due_date) {
         const cls = !t.completed && t.due_date < today ? 'overdue' : (t.due_date === today ? 'today' : '');
         const label = t.due_date === today ? 'Today' : t.due_date;
-        dueChip = `<span class="chip ${cls}">${t.is_recurring ? '↻ ' : '📅 '}${esc(label)}${t.due_string && t.is_recurring ? ' · ' + esc(t.due_string) : ''}</span>`;
+        const tm = t.due_time ? (' ' + t.due_time) : '';
+        const dur = t.duration_mins > 0 ? (' · ' + t.duration_mins + 'm') : '';
+        dueChip = `<span class="chip ${cls}">${t.is_recurring ? '↻ ' : '📅 '}${esc(label + tm + dur)}${t.due_string && t.is_recurring ? ' · ' + esc(t.due_string) : ''}</span>`;
       }
       const dlChip = t.deadline ? `<span class="chip deadline">🎯 ${esc(t.deadline)}</span>` : '';
       const projChip = (activeNav.kind !== 'project' && proj) ? `<span class="chip"># ${esc(proj.name)}</span>` : '';
@@ -686,6 +818,15 @@ pub fn index_html() -> str {
     function renderMain() {
       if (!snap) return;
       const titleEl = document.getElementById('view-title');
+      const isProj = activeNav.kind === 'project';
+      const vmBtn = document.getElementById('view-mode-btn');
+      const addSecBtn = document.getElementById('add-section-btn');
+      const mainContent = document.getElementById('main-content');
+      vmBtn.style.display = isProj ? '' : 'none';
+      addSecBtn.style.display = isProj ? '' : 'none';
+      vmBtn.textContent = projectBoardMode ? '☰ List' : '▦ Board';
+      mainContent.classList.toggle('wide', isProj && projectBoardMode);
+
       if (activeNav.kind === 'view') {
         const names = { inbox: 'Inbox', today: 'Today', upcoming: 'Upcoming', all_open: 'All Open Tasks', completed: 'Completed' };
         titleEl.textContent = names[activeNav.value] || 'Tasks';
@@ -693,12 +834,52 @@ pub fn index_html() -> str {
         titleEl.textContent = projectById(activeNav.value)?.name || 'Project';
       } else if (activeNav.kind === 'label') {
         titleEl.textContent = '@' + activeNav.value;
+      } else if (activeNav.kind === 'filter') {
+        const f = (snap.filters || []).find(x => x.id === activeNav.value);
+        titleEl.textContent = f ? ('Filter: ' + f.name) : 'Filter';
       }
 
       const tasks = filteredTasks();
       const container = document.getElementById('task-container');
-      if (!tasks.length) {
+      const projSections = isProj ? (snap.sections || []).filter(s => s.project_id === activeNav.value) : [];
+
+      if (isProj && projectBoardMode) {
+        const cols = [{ id: 0, name: 'No Section', isDefault: true }, ...projSections.map(s => ({ id: s.id, name: s.name, isDefault: false }))];
+        container.innerHTML = `<div class="kanban-board">${cols.map(col => {
+          const colTasks = tasks.filter(t => (t.section_id || 0) === col.id);
+          const secBtns = col.isDefault ? '' : `<div style="display:flex;gap:4px">
+            <button class="icon-btn" title="Rename section" onclick="renameSection(${col.id}, '${esc(col.name).replace(/'/g, "\\'")}')">✎</button>
+            <button class="icon-btn" title="Delete section" onclick="removeSection(${col.id})">×</button>
+          </div>`;
+          return `<div class="kanban-col" data-section-col="${col.id}">
+            <div class="kanban-col-head"><span>${esc(col.name)} <span class="nav-count">${colTasks.length}</span></span>${secBtns}</div>
+            <div class="task-list">${colTasks.map(renderTaskCard).join('') || '<div class="hint" style="padding:12px;text-align:center">Drop tasks here</div>'}</div>
+          </div>`;
+        }).join('')}</div>`;
+        bindKanbanDragHandlers();
+        return;
+      }
+
+      if (!tasks.length && !projSections.length) {
         container.innerHTML = '<div class="empty">All clear here. Add a task above!</div>';
+        return;
+      }
+
+      if (isProj && projSections.length > 0) {
+        let html = '';
+        const unsec = tasks.filter(t => !t.section_id || t.section_id === 0);
+        if (unsec.length) {
+          html += `<div class="task-list">${unsec.map(renderTaskCard).join('')}</div>`;
+        }
+        for (const s of projSections) {
+          const stasks = tasks.filter(t => t.section_id === s.id);
+          html += `<div class="group-header"><span>${esc(s.name)} (${stasks.length})</span><div style="display:flex;gap:6px">
+            <button class="mini-btn" onclick="renameSection(${s.id}, '${esc(s.name).replace(/'/g, "\\'")}')">Rename</button>
+            <button class="mini-btn" style="color:#f87171" onclick="removeSection(${s.id})">Delete</button>
+          </div></div><div class="task-list">${stasks.map(renderTaskCard).join('') || '<div class="hint" style="padding:6px 4px">No tasks in this section</div>'}</div>`;
+        }
+        container.innerHTML = html;
+        bindDragHandlers();
         return;
       }
 
@@ -731,6 +912,43 @@ pub fn index_html() -> str {
 
       bindDragHandlers();
     }
+
+    function bindKanbanDragHandlers() {
+      document.querySelectorAll('.kanban-col[data-section-col]').forEach(col => {
+        col.addEventListener('dragover', e => { e.preventDefault(); col.classList.add('drop-over'); });
+        col.addEventListener('dragleave', () => col.classList.remove('drop-over'));
+        col.addEventListener('drop', async e => {
+          e.preventDefault();
+          col.classList.remove('drop-over');
+          const tid = Number(e.dataTransfer.getData('text/plain'));
+          const secId = Number(col.dataset.sectionCol);
+          if (!tid) return;
+          await api(`/api/tasks/${tid}`, { method: 'PATCH', body: JSON.stringify({ section_id: secId }) });
+          await refresh();
+        });
+      });
+      document.querySelectorAll('.kanban-board article.task[data-id]').forEach(el => {
+        el.setAttribute('draggable', 'true');
+        el.addEventListener('dragstart', e => {
+          e.dataTransfer.setData('text/plain', el.dataset.id);
+          el.classList.add('dragging');
+        });
+        el.addEventListener('dragend', () => el.classList.remove('dragging'));
+      });
+    }
+
+    window.renameSection = async (id, curName) => {
+      const next = prompt('Rename section:', curName);
+      if (!next || !next.trim()) return;
+      await api(`/api/sections/${id}`, { method: 'PATCH', body: JSON.stringify({ name: next.trim() }) });
+      await refresh();
+    };
+
+    window.removeSection = async (id) => {
+      if (!confirm('Delete this section? Tasks will stay in the project (unsectioned).')) return;
+      await api(`/api/sections/${id}`, { method: 'DELETE' });
+      await refresh();
+    };
 
     function bindDragHandlers() {
       document.querySelectorAll('article.task[data-id]').forEach(el => {
@@ -870,8 +1088,11 @@ pub fn index_html() -> str {
       document.getElementById('ed-desc').value = '';
       const defProj = activeNav.kind === 'project' ? activeNav.value : (inboxProject()?.id || 1);
       document.getElementById('ed-project').value = String(defProj);
+      renderSectionSelect(defProj, 0);
       document.getElementById('ed-priority').value = '1';
       document.getElementById('ed-due').value = (activeNav.kind === 'view' && activeNav.value === 'today') ? snap.today : '';
+      document.getElementById('ed-time').value = '';
+      document.getElementById('ed-dur').value = '';
       document.getElementById('ed-deadline').value = '';
       document.getElementById('ed-recur').value = '';
       syncRecurPresetSelect('');
@@ -894,8 +1115,11 @@ pub fn index_html() -> str {
       document.getElementById('ed-content').value = t.content;
       document.getElementById('ed-desc').value = t.description || '';
       document.getElementById('ed-project').value = String(t.project_id);
+      renderSectionSelect(t.project_id, t.section_id || 0);
       document.getElementById('ed-priority').value = String(t.priority);
       document.getElementById('ed-due').value = t.due_date || '';
+      document.getElementById('ed-time').value = t.due_time || '';
+      document.getElementById('ed-dur').value = t.duration_mins > 0 ? String(t.duration_mins) : '';
       document.getElementById('ed-deadline').value = t.deadline || '';
       const rval = t.is_recurring ? (t.due_string || '') : '';
       document.getElementById('ed-recur').value = rval;
@@ -1056,8 +1280,11 @@ pub fn index_html() -> str {
       const recur = document.getElementById('ed-recur').value.trim();
       const labels = document.getElementById('ed-labels').value.split(',').map(s => s.trim()).filter(Boolean);
       const projId = Number(document.getElementById('ed-project').value);
+      const secId = Number(document.getElementById('ed-section').value) || 0;
       const prio = Number(document.getElementById('ed-priority').value);
       const due = document.getElementById('ed-due').value;
+      const dueTime = document.getElementById('ed-time').value;
+      const durVal = Number(document.getElementById('ed-dur').value) || 0;
       const deadline = document.getElementById('ed-deadline').value;
       if (editingTaskId === 'NEW') {
         const created = await api('/api/tasks', {
@@ -1066,8 +1293,11 @@ pub fn index_html() -> str {
             content,
             description: document.getElementById('ed-desc').value,
             project_id: projId,
+            section_id: secId,
             priority: prio !== 1 ? prio : undefined,
             due_date: due || undefined,
+            due_time: dueTime || undefined,
+            duration_mins: durVal > 0 ? durVal : undefined,
             deadline,
             due_string: recur || undefined,
             is_recurring: recur ? true : undefined,
@@ -1088,8 +1318,11 @@ pub fn index_html() -> str {
           content,
           description: document.getElementById('ed-desc').value,
           project_id: projId,
+          section_id: secId,
           priority: prio,
           due_date: due,
+          due_time: dueTime,
+          duration_mins: durVal,
           deadline,
           due_string: recur,
           is_recurring: recur.length > 0,
@@ -1132,15 +1365,20 @@ pub fn index_html() -> str {
       e.preventDefault();
       const contentEl = document.getElementById('qa-content');
       const dueEl = document.getElementById('qa-due');
+      const timeEl = document.getElementById('qa-time');
+      const durEl = document.getElementById('qa-dur');
       const recurEl = document.getElementById('qa-recur');
       const prioVal = Number(document.getElementById('qa-priority').value);
       const projVal = Number(document.getElementById('qa-project').value);
+      const durVal = Number(durEl.value) || 0;
       const recur = recurEl.value.trim();
       const payload = {
         content: contentEl.value,
         project_id: activeNav.kind === 'project' ? activeNav.value : (projVal || undefined),
         priority: prioVal !== 1 ? prioVal : undefined,
         due_date: dueEl.value || (activeNav.kind === 'view' && activeNav.value === 'today' ? snap.today : undefined),
+        due_time: timeEl.value || undefined,
+        duration_mins: durVal > 0 ? durVal : undefined,
         due_string: recur || undefined,
         is_recurring: recur ? true : undefined,
         labels: activeNav.kind === 'label' ? [activeNav.value] : [],
@@ -1149,6 +1387,8 @@ pub fn index_html() -> str {
       const created = await api('/api/tasks', { method: 'POST', body: JSON.stringify(payload) });
       contentEl.value = '';
       dueEl.value = '';
+      timeEl.value = '';
+      durEl.value = '';
       recurEl.value = '';
       document.getElementById('qa-priority').value = '1';
       await refresh();
@@ -1254,6 +1494,109 @@ pub fn index_html() -> str {
       a.click();
       setTimeout(() => URL.revokeObjectURL(a.href), 1000);
     }
+
+    function renderFiltersManager() {
+      const listEl = document.getElementById('fm-list');
+      const items = snap?.filters || [];
+      if (!items.length) {
+        listEl.innerHTML = '<div class="hint">No saved filters yet. Add one above!</div>';
+        return;
+      }
+      listEl.innerHTML = items.map(f => `<div class="label-mgr-row">
+        <span class="dot-color" style="background:${COLOR_MAP[f.color] || '#4073ff'}"></span>
+        <input id="fm-name-${f.id}" value="${esc(f.name)}" style="max-width:150px" />
+        <input id="fm-query-${f.id}" value="${esc(f.query)}" />
+        <button class="btn ghost" type="button" onclick="saveFilter(${f.id})">Save</button>
+        <button class="btn danger" type="button" onclick="removeFilter(${f.id})">Delete</button>
+      </div>`).join('');
+    }
+
+    window.saveFilter = async (id) => {
+      const name = document.getElementById('fm-name-' + id).value.trim();
+      const query = document.getElementById('fm-query-' + id).value.trim();
+      if (!name || !query) return;
+      try {
+        await api(`/api/filters/${id}`, { method: 'PATCH', body: JSON.stringify({ name, query }) });
+        await refresh();
+        showToast('Saved filter');
+      } catch (err) {
+        showToast(err.message || 'Invalid filter query');
+      }
+    };
+
+    window.removeFilter = async (id) => {
+      await api(`/api/filters/${id}`, { method: 'DELETE' });
+      if (activeNav.kind === 'filter' && activeNav.value === id) {
+        activeNav = { kind: 'view', value: 'inbox' };
+        activeFilterTasks = null;
+      }
+      await refresh();
+    };
+
+    document.getElementById('ed-project').addEventListener('change', (e) => {
+      renderSectionSelect(Number(e.target.value), 0);
+    });
+    document.getElementById('view-mode-btn').onclick = () => {
+      projectBoardMode = !projectBoardMode;
+      renderMain();
+    };
+    document.getElementById('add-section-btn').onclick = async () => {
+      if (activeNav.kind !== 'project') return;
+      const name = prompt('New section name:');
+      if (!name || !name.trim()) return;
+      await api('/api/sections', { method: 'POST', body: JSON.stringify({ project_id: activeNav.value, name: name.trim() }) });
+      await refresh();
+    };
+    document.getElementById('new-filter-btn').onclick = () => {
+      renderFiltersManager();
+      document.getElementById('filters-modal').classList.add('open');
+      document.getElementById('fm-new-name').focus();
+    };
+    document.getElementById('manage-filters-btn').onclick = () => {
+      renderFiltersManager();
+      document.getElementById('filters-modal').classList.add('open');
+    };
+    document.getElementById('fm-close').onclick = () => document.getElementById('filters-modal').classList.remove('open');
+    document.getElementById('filters-modal').onclick = (e) => { if (e.target.id === 'filters-modal') document.getElementById('filters-modal').classList.remove('open'); };
+    document.getElementById('create-filter-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const nameEl = document.getElementById('fm-new-name');
+      const queryEl = document.getElementById('fm-new-query');
+      const color = document.getElementById('fm-new-color').value;
+      if (!nameEl.value.trim() || !queryEl.value.trim()) return;
+      try {
+        await api('/api/filters', { method: 'POST', body: JSON.stringify({ name: nameEl.value.trim(), query: queryEl.value.trim(), color }) });
+        nameEl.value = '';
+        queryEl.value = '';
+        await refresh();
+        renderFiltersManager();
+      } catch (err) {
+        showToast(err.message || 'Invalid filter query');
+      }
+    });
+
+    async function loadCalendarModal() {
+      const info = await api('/api/calendar/token');
+      document.getElementById('cal-url').value = window.location.origin + info.url;
+    }
+    document.getElementById('calendar-btn').onclick = async () => {
+      closeSidebarMobile();
+      document.getElementById('calendar-modal').classList.add('open');
+      await loadCalendarModal();
+    };
+    document.getElementById('cal-close').onclick = () => document.getElementById('calendar-modal').classList.remove('open');
+    document.getElementById('calendar-modal').onclick = (e) => { if (e.target.id === 'calendar-modal') document.getElementById('calendar-modal').classList.remove('open'); };
+    document.getElementById('cal-copy').onclick = async () => {
+      const v = document.getElementById('cal-url').value;
+      if (navigator.clipboard) await navigator.clipboard.writeText(v);
+      showToast('Copied calendar feed URL');
+    };
+    document.getElementById('cal-rotate').onclick = async () => {
+      if (!confirm('Rotate secret calendar URL? Existing calendar subscriptions will stop working until updated.')) return;
+      const info = await api('/api/calendar/token/rotate', { method: 'POST' });
+      document.getElementById('cal-url').value = window.location.origin + info.url;
+      showToast('Rotated calendar feed secret');
+    };
 
     document.getElementById('undo-btn').onclick = performUndo;
     document.getElementById('act-undo-btn').onclick = performUndo;

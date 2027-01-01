@@ -414,3 +414,127 @@ test "auth hardening reports auth_required and protects sync, undo, export, and 
         assert !act.is_empty() && act[0].actor == "opencode-bot"
     }
 }
+
+test "quick add parses due times and durations" {
+    let today = std.time.parse_date("2026-12-30")?
+    let p = parse_quick_add("Dentist tomorrow at 2:30pm for 45m p2 #Health", today)
+    assert p.content == "Dentist"
+    assert p.due_date == .Some("2026-12-31")
+    assert p.due_time == .Some("14:30")
+    assert p.duration_mins == .Some(45)
+    assert p.priority == .Some(3)
+    assert p.project_name == .Some("Health")
+
+    let p2 = parse_quick_add("Standup at 9am for 1h30m", today)
+    assert p2.content == "Standup"
+    assert p2.due_date == .Some("2026-12-30")
+    assert p2.due_time == .Some("09:00")
+    assert p2.duration_mins == .Some(90)
+}
+
+test "saved filters, boolean DSL queries, and project sections work end-to-end" {
+    provide {
+        std.sys.Clock.Fixed,
+        std.sys.Random.Fixed,
+        std.sys.MemFs,
+        sql.sqlite.Memory,
+        http.SseHub.Memory(http.SseHubConfig {}),
+        ApiAuth.Open,
+        TodoStore.Sqlite,
+        TodoExchange("", "", "", "", "", ""),
+    } {
+        TodoStore.init()?
+        let server = http.TestServer.new()?
+
+        let work = server.post_json("/api/projects", CreateProjectInput { name: "Work", color: "blue" }).json<ProjectView>()?
+        let sec = server.post_json("/api/sections", CreateSectionInput { project_id: work.id, name: "Backlog" }).json<Section>()?
+        let sec_renamed = server.call(
+            http.TestReq.patch("/api/sections/${sec.id}").body_json("{\"name\":\"In Progress\"}"),
+        ).json<Section>()?
+        assert sec_renamed.name == "In Progress"
+
+        let t1 = server.post_json(
+            "/api/tasks",
+            CreateTaskInput {
+                content: "Ship feature at 14:30 for 60m p1 #Work @release",
+                section_id: sec.id,
+                quick_add: true,
+            },
+        ).json<TaskView>()?
+        assert t1.section_id == sec.id
+        assert t1.due_time == "14:30" && t1.duration_mins == 60
+
+        let _ = server.post_json("/api/tasks", CreateTaskInput { content: "Someday idea" })
+
+        // Invalid filter query rejected with 400
+        let bad = server.post_json("/api/filters", CreateFilterInput { name: "Broken", query: "(p1 &" })
+        assert bad.status == 400u16
+
+        // Valid filter created and present in snapshot
+        let f_res = server.post_json("/api/filters", CreateFilterInput { name: "Urgent Work", query: "p1 & #Work & has time" })
+        assert f_res.status == 201u16
+        let snap = server.get("/api/sync").json<SyncSnapshot>()?
+        assert snap.filters.len() == 1u64
+
+        // Evaluate ad-hoc filter query via URL-encoded ?q=
+        let matched = server.get("/api/tasks/filter?q=p1+%26+%23Work+%26+has+time").json<Vec<TaskView>>()?
+        assert matched.len() == 1u64 && matched[0].id == t1.id
+
+        let nodate = server.get("/api/tasks/filter?q=no+date").json<Vec<TaskView>>()?
+        assert nodate.len() == 1u64 && nodate[0].content == "Someday idea"
+    }
+}
+
+test "revocable calendar .ics feed authenticates by secret token and renders all-day and timed VEVENTs" {
+    provide {
+        std.sys.Clock.Fixed,
+        std.sys.Random.Fixed,
+        std.sys.MemFs,
+        sql.sqlite.Memory,
+        http.SseHub.Memory(http.SseHubConfig {}),
+        ApiAuth.Tokens("full-secret", "agent-secret", "ro-secret"),
+        TodoStore.Sqlite,
+        TodoExchange("", "", "", "", "", ""),
+    } {
+        TodoStore.init()?
+        let server = http.TestServer.new()?
+
+        // Create an all-day task and a timed task
+        let _ = server.call(
+            http.TestReq.post("/api/tasks")
+                .bearer("full-secret")
+                .body_json("{\"content\":\"Pay taxes\",\"due_date\":\"2026-04-15\",\"priority\":4}"),
+        )
+        let _ = server.call(
+            http.TestReq.post("/api/tasks")
+                .bearer("full-secret")
+                .body_json("{\"content\":\"Dentist\",\"due_date\":\"2026-04-16\",\"due_time\":\"14:30\",\"duration_mins\":45}"),
+        )
+
+        // Fetch secret feed token (requires auth)
+        assert server.get("/api/calendar/token").status == 401u16
+        let tok_info = server.call(http.TestReq.get("/api/calendar/token").bearer("full-secret")).json<CalendarTokenInfo>()?
+        assert !tok_info.token.is_empty() && tok_info.url.ends_with(".ics")
+
+        // Wrong token rejected with 404
+        assert server.get("/api/calendar/wrongtoken.ics").status == 404u16
+
+        // Valid secret feed URL works WITHOUT Authorization header
+        let ics_res = server.get(tok_info.url)
+        assert ics_res.status == 200u16
+        let body = ics_res.body_text()?
+        assert body.contains("BEGIN:VCALENDAR")
+        assert body.contains("DTSTART;VALUE=DATE:20260415")
+        assert body.contains("DTEND;VALUE=DATE:20260416")
+        assert body.contains("SUMMARY:[P1] Pay taxes")
+        assert body.contains("DTSTART:20260416T143000")
+        assert body.contains("DTEND:20260416T151500")
+        assert body.contains("SUMMARY:Dentist")
+
+        // Rotate token -> old token immediately revoked (404), new token works (200)
+        let rot = server.call(http.TestReq.post("/api/calendar/token/rotate").bearer("full-secret")).json<CalendarTokenInfo>()?
+        assert rot.token != tok_info.token
+        assert server.get(tok_info.url).status == 404u16
+        assert server.get(rot.url).status == 200u16
+    }
+}

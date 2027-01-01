@@ -1,0 +1,306 @@
+namespace todo
+
+@derive(Eq, Show)
+pub enum FilterNode {
+    Or { left: u64, right: u64 }
+    And { left: u64, right: u64 }
+    Not { inner: u64 }
+    Today
+    Overdue
+    Upcoming
+    NoDate
+    HasTime
+    Recurring
+    Completed
+    Open
+    WithinDays { days: i64 }
+    PriorityEq { level: i64 }
+    Project { name_low: str }
+    Label { name_low: str }
+    Search { needle_low: str }
+}
+
+pub struct FilterProgram {
+    pub nodes: Vec<FilterNode>
+    pub root: u64
+}
+
+@derive(Eq, Show)
+priv enum FilterTok {
+    And
+    Or
+    Not
+    LParen
+    RParen
+    Word(str)
+}
+
+priv fn tokenize_filter(raw: str) -> Vec<FilterTok> {
+    let out: Vec<FilterTok> = []
+    let cur = ""
+    let i: u64 = 0u64
+    let n = raw.len()
+    while i < n {
+        let b = raw.byte(i)
+        let is_ws = b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+        let is_op = b == 38u8 || b == 124u8 || b == 33u8 || b == 40u8 || b == 41u8
+        if is_ws || is_op {
+            if !cur.is_empty() {
+                out.push(.Word(cur))
+                cur = ""
+            }
+            if b == 38u8 {
+                out.push(.And)
+            } else if b == 124u8 {
+                out.push(.Or)
+            } else if b == 33u8 {
+                out.push(.Not)
+            } else if b == 40u8 {
+                out.push(.LParen)
+            } else if b == 41u8 {
+                out.push(.RParen)
+            }
+            i += 1u64
+        } else {
+            let next_i = i + 1u64
+            while next_i < n && !raw.is_char_boundary(next_i) {
+                next_i += 1u64
+            }
+            cur.push(raw[i..next_i].clone())
+            i = next_i
+        }
+    }
+    if !cur.is_empty() {
+        out.push(.Word(cur))
+    }
+    out
+}
+
+priv struct FilterParser {
+    priv toks: Vec<FilterTok>
+    priv pos: u64
+    priv nodes: Vec<FilterNode>
+}
+
+priv fn push_node(mut p: FilterParser, move node: FilterNode) -> u64 {
+    let idx = p.nodes.len()
+    p.nodes.push(move node)
+    idx
+}
+
+priv fn parse_or(mut p: FilterParser) -> u64 fails { AppError } {
+    let left = parse_and(mut p)?
+    while p.pos < p.toks.len() {
+        if p.toks[p.pos] is .Or {
+            p.pos += 1u64
+            let right = parse_and(mut p)?
+            left = push_node(mut p, .Or { left, right })
+        } else {
+            break
+        }
+    }
+    left
+}
+
+priv fn parse_and(mut p: FilterParser) -> u64 fails { AppError } {
+    let left = parse_not(mut p)?
+    while p.pos < p.toks.len() {
+        if p.toks[p.pos] is .And {
+            p.pos += 1u64
+            let right = parse_not(mut p)?
+            left = push_node(mut p, .And { left, right })
+        } else {
+            break
+        }
+    }
+    left
+}
+
+priv fn parse_not(mut p: FilterParser) -> u64 fails { AppError } {
+    if p.pos < p.toks.len() {
+        if p.toks[p.pos] is .Not {
+            p.pos += 1u64
+            let inner = parse_not(mut p)?
+            return push_node(mut p, .Not { inner })
+        }
+    }
+    parse_primary(mut p)?
+}
+
+priv fn parse_primary(mut p: FilterParser) -> u64 fails { AppError } {
+    if p.pos >= p.toks.len() {
+        fail .InvalidInput { message: "unexpected end of filter query" }
+    }
+    match p.toks[p.pos] {
+        .LParen => {
+            p.pos += 1u64
+            let inner = parse_or(mut p)?
+            if p.pos >= p.toks.len() || !(p.toks[p.pos] is .RParen) {
+                fail .InvalidInput { message: "unclosed '(' in filter query" }
+            }
+            p.pos += 1u64
+            inner
+        }
+        .Word(w) => {
+            let word = w.clone()
+            p.pos += 1u64
+            let low = std.text.ascii_lower_str(word)
+            if low == "today" {
+                return push_node(mut p, .Today)
+            }
+            if low == "overdue" {
+                return push_node(mut p, .Overdue)
+            }
+            if low == "upcoming" {
+                return push_node(mut p, .Upcoming)
+            }
+            if low == "nodate" {
+                return push_node(mut p, .NoDate)
+            }
+            if low == "no" && p.pos < p.toks.len() {
+                if p.toks[p.pos] is .Word(nxt) {
+                    if std.text.ascii_lower_str(nxt) == "date" {
+                        p.pos += 1u64
+                        return push_node(mut p, .NoDate)
+                    }
+                }
+            }
+            if low == "hastime" {
+                return push_node(mut p, .HasTime)
+            }
+            if low == "has" && p.pos < p.toks.len() {
+                if p.toks[p.pos] is .Word(nxt) {
+                    if std.text.ascii_lower_str(nxt) == "time" {
+                        p.pos += 1u64
+                        return push_node(mut p, .HasTime)
+                    }
+                }
+            }
+            if low == "recurring" {
+                return push_node(mut p, .Recurring)
+            }
+            if low == "completed" {
+                return push_node(mut p, .Completed)
+            }
+            if low == "open" {
+                return push_node(mut p, .Open)
+            }
+            if low == "p1" {
+                return push_node(mut p, .PriorityEq { level: 4 })
+            }
+            if low == "p2" {
+                return push_node(mut p, .PriorityEq { level: 3 })
+            }
+            if low == "p3" {
+                return push_node(mut p, .PriorityEq { level: 2 })
+            }
+            if low == "p4" {
+                return push_node(mut p, .PriorityEq { level: 1 })
+            }
+            if low.starts_with("#") && low.len() > 1u64 {
+                return push_node(mut p, .Project { name_low: low[1..low.len()].clone() })
+            }
+            if low.starts_with("@") && low.len() > 1u64 {
+                return push_node(mut p, .Label { name_low: low[1..low.len()].clone() })
+            }
+            if low.starts_with("search:") && low.len() > 7u64 {
+                return push_node(mut p, .Search { needle_low: low[7..low.len()].clone() })
+            }
+            // "<N> days" / "<N> day"
+            let num_opt: Option<u64> = try {
+                .Some(std.num.parse_u64(low)?)
+            } catch {
+                std.Malformed { .. } | std.Overflow { .. } => .None
+            }
+            if num_opt is .Some(n) && n >= 1u64 && n <= 3650u64 && p.pos < p.toks.len() {
+                if p.toks[p.pos] is .Word(nxt) {
+                    let nl = std.text.ascii_lower_str(nxt)
+                    if nl == "day" || nl == "days" {
+                        p.pos += 1u64
+                        return push_node(mut p, .WithinDays { days: n.to_i64() })
+                    }
+                }
+            }
+            push_node(mut p, .Search { needle_low: low })
+        }
+        _ => fail .InvalidInput { message: "unexpected operator in filter query" }
+    }
+}
+
+pub fn parse_filter_query(raw: str) -> FilterProgram fails { AppError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        fail .InvalidInput { message: "filter query cannot be empty" }
+    }
+    let toks = tokenize_filter(trimmed)
+    if toks.is_empty() {
+        fail .InvalidInput { message: "filter query cannot be empty" }
+    }
+    let parser = FilterParser { toks: move toks, pos: 0u64, nodes: [] }
+    let root = parse_or(mut parser)?
+    if parser.pos < parser.toks.len() {
+        fail .InvalidInput { message: "unexpected trailing tokens in filter query" }
+    }
+    FilterProgram { nodes: move parser.nodes, root }
+}
+
+priv fn eval_node(
+    prog: FilterProgram,
+    idx: u64,
+    task: TaskView,
+    project_low: str,
+    today: std.time.Date,
+    today_s: str,
+) -> bool {
+    match prog.nodes[idx] {
+        .Or { left, right } => {
+            eval_node(prog, left, task, project_low, today, today_s)
+                || eval_node(prog, right, task, project_low, today, today_s)
+        }
+        .And { left, right } => {
+            eval_node(prog, left, task, project_low, today, today_s)
+                && eval_node(prog, right, task, project_low, today, today_s)
+        }
+        .Not { inner } => !eval_node(prog, inner, task, project_low, today, today_s)
+        .Today => !task.completed && !task.due_date.is_empty() && task.due_date == today_s
+        .Overdue => !task.completed && !task.due_date.is_empty() && task.due_date < today_s
+        .Upcoming => !task.completed && !task.due_date.is_empty() && task.due_date >= today_s
+        .NoDate => task.due_date.is_empty()
+        .HasTime => !task.due_time.is_empty()
+        .Recurring => task.is_recurring
+        .Completed => task.completed
+        .Open => !task.completed
+        .WithinDays { days } => {
+            if task.completed || task.due_date.is_empty() {
+                return false
+            }
+            let limit = std.time.format_date(std.time.add_days(today, days))
+            task.due_date <= limit
+        }
+        .PriorityEq { level } => task.priority == level
+        .Project { name_low } => project_low == name_low
+        .Label { name_low } => {
+            for l in task.labels {
+                if std.text.ascii_lower_str(l) == name_low {
+                    return true
+                }
+            }
+            false
+        }
+        .Search { needle_low } => {
+            std.text.ascii_lower_str(task.content).contains(needle_low)
+                || std.text.ascii_lower_str(task.description).contains(needle_low)
+        }
+    }
+}
+
+pub fn eval_filter(
+    prog: FilterProgram,
+    task: TaskView,
+    project_name: str,
+    today: std.time.Date,
+    today_s: str,
+) -> bool {
+    let project_low = std.text.ascii_lower_str(project_name)
+    eval_node(prog, prog.root, task, project_low, today, today_s)
+}

@@ -226,12 +226,142 @@ pub fn next_recurring_date(due_string: str, current_due: str, today: std.time.Da
     std.time.format_date(std.time.add_days(base, 1))
 }
 
+priv fn pad2(n: u64) -> str {
+    if n < 10u64 { "0$n" } else { "$n" }
+}
+
+/// Parses time tokens like `"2:30pm"`, `"9am"`, `"14:30"`, `"12pm"`, `"12am"` into `"HH:MM"`.
+pub fn parse_time_token(raw: str) -> Option<str> {
+    let low = std.text.ascii_lower_str(raw.trim())
+    if low.is_empty() {
+        return .None
+    }
+    let is_am = low.ends_with("am")
+    let is_pm = low.ends_with("pm")
+    let core = if is_am || is_pm {
+        low[0..low.len() - 2u64].clone()
+    } else {
+        low
+    }
+    if core.is_empty() {
+        return .None
+    }
+    let hh: u64 = 0u64
+    let mm: u64 = 0u64
+    if core.contains(":") {
+        let parts = core.split(":")
+        if parts.len() != 2u64 {
+            return .None
+        }
+        hh = std.num.parse_u64(parts[0]) catch {
+            std.Malformed { .. } | std.Overflow { .. } => return .None
+        }
+        mm = std.num.parse_u64(parts[1]) catch {
+            std.Malformed { .. } | std.Overflow { .. } => return .None
+        }
+    } else if is_am || is_pm {
+        hh = std.num.parse_u64(core) catch {
+            std.Malformed { .. } | std.Overflow { .. } => return .None
+        }
+        mm = 0u64
+    } else {
+        return .None
+    }
+    if mm > 59u64 {
+        return .None
+    }
+    if is_am || is_pm {
+        if hh < 1u64 || hh > 12u64 {
+            return .None
+        }
+        if is_am && hh == 12u64 {
+            hh = 0u64
+        } else if is_pm && hh < 12u64 {
+            hh += 12u64
+        }
+    } else if hh > 23u64 {
+        return .None
+    }
+    .Some("${pad2(hh)}:${pad2(mm)}")
+}
+
+/// Parses duration tokens like `"45m"`, `"30min"`, `"1h"`, `"2hr"`, `"1h30m"` into minutes (`1..=1440`).
+pub fn parse_duration_token(raw: str) -> Option<i64> {
+    let low = std.text.ascii_lower_str(raw.trim())
+    if low.is_empty() {
+        return .None
+    }
+    // Combined form: "1h30m"
+    if low.contains("h") && low.ends_with("m") {
+        let parts = low.split("h")
+        if parts.len() == 2u64 {
+            let h = std.num.parse_u64(parts[0]) catch {
+                std.Malformed { .. } | std.Overflow { .. } => return .None
+            }
+            let m_part = parts[1][0..parts[1].len() - 1u64].clone()
+            let m = std.num.parse_u64(m_part) catch {
+                std.Malformed { .. } | std.Overflow { .. } => return .None
+            }
+            let total = (h * 60u64 + m).to_i64()
+            if total >= 1 && total <= 1440 {
+                return .Some(total)
+            }
+        }
+        return .None
+    }
+    if low.ends_with("mins") && low.len() > 4u64 {
+        let n = std.num.parse_u64(low[0..low.len() - 4u64].clone()) catch {
+            std.Malformed { .. } | std.Overflow { .. } => return .None
+        }
+        let v = n.to_i64()
+        return if v >= 1 && v <= 1440 { .Some(v) } else { .None }
+    }
+    if low.ends_with("min") && low.len() > 3u64 {
+        let n = std.num.parse_u64(low[0..low.len() - 3u64].clone()) catch {
+            std.Malformed { .. } | std.Overflow { .. } => return .None
+        }
+        let v = n.to_i64()
+        return if v >= 1 && v <= 1440 { .Some(v) } else { .None }
+    }
+    if low.ends_with("m") && low.len() > 1u64 {
+        let n = std.num.parse_u64(low[0..low.len() - 1u64].clone()) catch {
+            std.Malformed { .. } | std.Overflow { .. } => return .None
+        }
+        let v = n.to_i64()
+        return if v >= 1 && v <= 1440 { .Some(v) } else { .None }
+    }
+    if low.ends_with("hrs") && low.len() > 3u64 {
+        let n = std.num.parse_u64(low[0..low.len() - 3u64].clone()) catch {
+            std.Malformed { .. } | std.Overflow { .. } => return .None
+        }
+        let v = (n * 60u64).to_i64()
+        return if v >= 1 && v <= 1440 { .Some(v) } else { .None }
+    }
+    if low.ends_with("hr") && low.len() > 2u64 {
+        let n = std.num.parse_u64(low[0..low.len() - 2u64].clone()) catch {
+            std.Malformed { .. } | std.Overflow { .. } => return .None
+        }
+        let v = (n * 60u64).to_i64()
+        return if v >= 1 && v <= 1440 { .Some(v) } else { .None }
+    }
+    if low.ends_with("h") && low.len() > 1u64 {
+        let n = std.num.parse_u64(low[0..low.len() - 1u64].clone()) catch {
+            std.Malformed { .. } | std.Overflow { .. } => return .None
+        }
+        let v = (n * 60u64).to_i64()
+        return if v >= 1 && v <= 1440 { .Some(v) } else { .None }
+    }
+    .None
+}
+
 /// Result of parsing a Todoist-style natural-language Quick-Add string:
-/// e.g. `"Pay rent tomorrow p1 #Finance @bills every month"`
+/// e.g. `"Pay rent tomorrow at 2:30pm for 45m p1 #Finance @bills every month"`
 pub struct ParsedQuickAdd {
     pub content: str
     pub priority: Option<i64>
     pub due_date: Option<str>
+    pub due_time: Option<str>
+    pub duration_mins: Option<i64>
     pub due_string: Option<str>
     pub is_recurring: bool
     pub project_name: Option<str>
@@ -243,6 +373,8 @@ pub fn parse_quick_add(raw: str, today: std.time.Date) -> ParsedQuickAdd {
     let kept: Vec<str> = []
     let priority: Option<i64> = .None
     let due_date: Option<str> = .None
+    let due_time: Option<str> = .None
+    let duration_mins: Option<i64> = .None
     let due_string: Option<str> = .None
     let is_recurring: bool = false
     let project_name: Option<str> = .None
@@ -347,6 +479,36 @@ pub fn parse_quick_add(raw: str, today: std.time.Date) -> ParsedQuickAdd {
             }
         }
 
+        // Time: "at 2:30pm", "at 14:30", "at 9am"
+        if low == "at" && i + 1u64 < tokens.len() {
+            if parse_time_token(tokens[i + 1u64]) is .Some(tm) {
+                due_time = .Some(tm)
+                if due_date is .None {
+                    due_date = .Some(std.time.format_date(today))
+                }
+                i += 2u64
+                continue
+            }
+        }
+        // Standalone am/pm time token: "2:30pm", "9am"
+        if (low.ends_with("am") || low.ends_with("pm")) && parse_time_token(tok) is .Some(tm) {
+            due_time = .Some(tm)
+            if due_date is .None {
+                due_date = .Some(std.time.format_date(today))
+            }
+            i += 1u64
+            continue
+        }
+
+        // Duration: "for 45m", "for 1h30m", "for 2h"
+        if low == "for" && i + 1u64 < tokens.len() {
+            if parse_duration_token(tokens[i + 1u64]) is .Some(mins) {
+                duration_mins = .Some(mins)
+                i += 2u64
+                continue
+            }
+        }
+
         kept.push(tok)
         i += 1u64
     }
@@ -357,6 +519,8 @@ pub fn parse_quick_add(raw: str, today: std.time.Date) -> ParsedQuickAdd {
         content: final_content,
         priority,
         due_date,
+        due_time,
+        duration_mins,
         due_string,
         is_recurring,
         project_name,

@@ -16,6 +16,11 @@ priv struct SqlTextRow {
 }
 
 @derive(sql.Row)
+priv struct SettingValRow {
+    priv val: str
+}
+
+@derive(sql.Row)
 priv struct TaskLabelRow {
     priv task_id: i64
     priv label_name: str
@@ -37,11 +42,17 @@ pub service TodoStore {
     fn delete_project(id: i64) fails { AppError }
     fn list_sections(project_id: Option<i64>) -> Vec<Section> fails { AppError }
     fn create_section(input: CreateSectionInput) -> Section fails { AppError }
+    fn update_section(id: i64, input: UpdateSectionInput) -> Section fails { AppError }
     fn delete_section(id: i64) fails { AppError }
     fn list_labels() -> Vec<Label> fails { AppError }
     fn create_label(input: CreateLabelInput) -> Label fails { AppError }
     fn update_label(id: i64, input: UpdateLabelInput) -> Label fails { AppError }
     fn delete_label(id: i64) fails { AppError }
+    fn list_filters() -> Vec<SavedFilter> fails { AppError }
+    fn create_filter(input: CreateFilterInput) -> SavedFilter fails { AppError }
+    fn update_filter(id: i64, input: UpdateFilterInput) -> SavedFilter fails { AppError }
+    fn delete_filter(id: i64) fails { AppError }
+    fn filter_tasks(query: str) -> Vec<TaskView> fails { AppError }
     fn list_tasks(view: str, project_id: Option<i64>, label: str, query: str) -> Vec<TaskView> fails { AppError }
     fn get_task(id: i64) -> TaskView fails { AppError }
     fn create_task(input: CreateTaskInput) -> TaskView fails { AppError }
@@ -60,6 +71,9 @@ pub service TodoStore {
     fn stats() -> StatsSummary fails { AppError }
     fn export_json() -> ExportPayload fails { AppError }
     fn export_markdown() -> str fails { AppError }
+    fn calendar_token() -> CalendarTokenInfo fails { AppError }
+    fn rotate_calendar_token() -> CalendarTokenInfo fails { AppError }
+    fn calendar_ics_for_token(token: str) -> str fails { AppError }
 }
 
 priv fn storage_err(e: sql.Error) -> AppError {
@@ -240,7 +254,7 @@ priv fn set_task_labels(task_id: i64, labels: [str]) needs { sql.Db } fails { Ap
 }
 
 priv fn select_task_row(id: i64) -> TaskRow needs { sql.Db } fails { AppError } {
-    let q = "SELECT id, project_id, section_id, parent_id, content, description, priority, due_date, due_string, is_recurring, deadline, completed, completed_at, sort_order, external_id, created_at, updated_at FROM tasks WHERE id = ?"
+    let q = "SELECT id, project_id, section_id, parent_id, content, description, priority, due_date, due_time, duration_mins, due_string, is_recurring, deadline, completed, completed_at, sort_order, external_id, created_at, updated_at FROM tasks WHERE id = ?"
     let rows = try {
         sql.query_as<TaskRow>(q, [sql.int(id)])?
     } catch {
@@ -346,7 +360,7 @@ priv fn compute_counts(tasks: [TaskView], inbox_id: i64, today: str) -> ViewCoun
 }
 
 priv fn load_all_task_views() -> Vec<TaskView> needs { sql.Db } fails { AppError } {
-    let q = "SELECT id, project_id, section_id, parent_id, content, description, priority, due_date, due_string, is_recurring, deadline, completed, completed_at, sort_order, external_id, created_at, updated_at FROM tasks ORDER BY completed ASC, sort_order ASC, id ASC"
+    let q = "SELECT id, project_id, section_id, parent_id, content, description, priority, due_date, due_time, duration_mins, due_string, is_recurring, deadline, completed, completed_at, sort_order, external_id, created_at, updated_at FROM tasks ORDER BY completed ASC, sort_order ASC, id ASC"
     let rows = try {
         sql.query_as<TaskRow>(q, [])?
     } catch {
@@ -362,7 +376,7 @@ priv fn load_all_task_views() -> Vec<TaskView> needs { sql.Db } fails { AppError
 }
 
 priv fn load_task_views_since(since_rev: i64) -> Vec<TaskView> needs { sql.Db } fails { AppError } {
-    let q = "SELECT id, project_id, section_id, parent_id, content, description, priority, due_date, due_string, is_recurring, deadline, completed, completed_at, sort_order, external_id, created_at, updated_at FROM tasks WHERE rev > ? ORDER BY completed ASC, sort_order ASC, id ASC"
+    let q = "SELECT id, project_id, section_id, parent_id, content, description, priority, due_date, due_time, duration_mins, due_string, is_recurring, deadline, completed, completed_at, sort_order, external_id, created_at, updated_at FROM tasks WHERE rev > ? ORDER BY completed ASC, sort_order ASC, id ASC"
     let rows = try {
         sql.query_as<TaskRow>(q, [sql.int(since_rev)])?
     } catch {
@@ -375,6 +389,45 @@ priv fn load_task_views_since(since_rev: i64) -> Vec<TaskView> needs { sql.Db } 
         out.push(row_to_task_view(r, move lbls))
     }
     out
+}
+
+priv fn generate_secret_hex(salt: u64) -> str needs { std.sys.Random } fails { AppError } {
+    let .Some(bound) = std.rand.Bound.check(256u64) else {
+        fail .Storage { message: "invalid rng bound" }
+    }
+    let mask = std.rand.stream_bytes(std.rand.splitmix_mix(salt), 24u64)
+    let bytes: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < 24u64 {
+        let v = std.rand.below(bound) catch {
+            e => fail .Storage { message: "rng failed: $e" }
+        }
+        bytes.push(v.to_u8() ^ mask[i])
+        i += 1u64
+    }
+    std.enc.hex_str(bytes.view_of())
+}
+
+priv fn load_or_create_calendar_token() -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AppError } {
+    let rows = try {
+        sql.query_as<SettingValRow>("SELECT val FROM settings WHERE key = 'calendar_token' LIMIT 1", [])?
+    } catch {
+        e => fail storage_err(e)
+    }
+    if !rows.is_empty() && !rows[0].val.is_empty() {
+        return rows[0].val.clone()
+    }
+    let rev = current_sync_rev()?
+    let tok = generate_secret_hex(now_ms().to_u64() ^ rev.to_u64())?
+    try {
+        let _ = sql.exec(
+            "INSERT OR REPLACE INTO settings(key, val) VALUES('calendar_token', ?)",
+            [sql.text(tok)],
+        )?
+    } catch {
+        e => fail storage_err(e)
+    }
+    tok
 }
 
 priv fn build_snapshot(since_rev: i64) -> SyncSnapshot needs { sql.Db, std.sys.Clock } fails { AppError } {
@@ -393,6 +446,14 @@ priv fn build_snapshot(since_rev: i64) -> SyncSnapshot needs { sql.Db, std.sys.C
     let labels = try {
         sql.query_as<Label>(
             "SELECT id, name, color, is_favorite, external_id FROM labels ORDER BY name ASC",
+            [],
+        )?
+    } catch {
+        e => fail storage_err(e)
+    }
+    let filters = try {
+        sql.query_as<SavedFilter>(
+            "SELECT id, name, query, color, is_favorite, sort_order FROM filters ORDER BY sort_order ASC, id ASC",
             [],
         )?
     } catch {
@@ -419,6 +480,7 @@ priv fn build_snapshot(since_rev: i64) -> SyncSnapshot needs { sql.Db, std.sys.C
             projects: move projects,
             sections: move sections,
             labels: move labels,
+            filters: move filters,
             tasks: move delta_tasks,
             tombstones: move tombs,
         }
@@ -432,12 +494,13 @@ priv fn build_snapshot(since_rev: i64) -> SyncSnapshot needs { sql.Db, std.sys.C
         projects: move projects,
         sections: move sections,
         labels: move labels,
+        filters: move filters,
         tasks: move all_tasks,
         tombstones: [],
     }
 }
 
-pub layer TodoStore.Sqlite: TodoStore needs { sql.Db, std.sys.Clock } {
+pub layer TodoStore.Sqlite: TodoStore needs { sql.Db, std.sys.Clock, std.sys.Random } {
     fn init() fails { AppError } {
         let ddl = r#"
 CREATE TABLE IF NOT EXISTS projects (
@@ -476,6 +539,8 @@ CREATE TABLE IF NOT EXISTS tasks (
     description TEXT NOT NULL DEFAULT '',
     priority INTEGER NOT NULL DEFAULT 1,
     due_date TEXT NOT NULL DEFAULT '',
+    due_time TEXT NOT NULL DEFAULT '',
+    duration_mins INTEGER NOT NULL DEFAULT 0,
     due_string TEXT NOT NULL DEFAULT '',
     is_recurring INTEGER NOT NULL DEFAULT 0,
     deadline TEXT NOT NULL DEFAULT '',
@@ -536,6 +601,20 @@ CREATE TABLE IF NOT EXISTS task_completions (
     completed_at INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS filters (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    query TEXT NOT NULL,
+    color TEXT NOT NULL DEFAULT 'blue',
+    is_favorite INTEGER NOT NULL DEFAULT 0,
+    sort_order INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS settings (
+    key TEXT PRIMARY KEY,
+    val TEXT NOT NULL DEFAULT ''
+);
+
 INSERT OR IGNORE INTO sync_meta(key, val) VALUES('sync_rev', 0);
 
 CREATE INDEX IF NOT EXISTS idx_tasks_project ON tasks(project_id);
@@ -551,7 +630,7 @@ CREATE INDEX IF NOT EXISTS idx_completions_at ON task_completions(completed_at);
         } catch {
             e => fail storage_err(e)
         }
-        // Safe idempotent migration for existing databases missing tasks.rev
+        // Safe idempotent migrations for existing databases missing newer columns
         let ddl_rows = try {
             sql.query_as<SqlTextRow>(
                 "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'tasks' LIMIT 1",
@@ -560,11 +639,28 @@ CREATE INDEX IF NOT EXISTS idx_completions_at ON task_completions(completed_at);
         } catch {
             e => fail storage_err(e)
         }
-        if !ddl_rows.is_empty() && !ddl_rows[0].sql.contains("rev INTEGER") {
-            try {
-                let _ = sql.exec("ALTER TABLE tasks ADD COLUMN rev INTEGER NOT NULL DEFAULT 0", [])?
-            } catch {
-                e => fail storage_err(e)
+        if !ddl_rows.is_empty() {
+            let tbl_sql = ddl_rows[0].sql.clone()
+            if !tbl_sql.contains("rev INTEGER") {
+                try {
+                    let _ = sql.exec("ALTER TABLE tasks ADD COLUMN rev INTEGER NOT NULL DEFAULT 0", [])?
+                } catch {
+                    e => fail storage_err(e)
+                }
+            }
+            if !tbl_sql.contains("due_time TEXT") {
+                try {
+                    let _ = sql.exec("ALTER TABLE tasks ADD COLUMN due_time TEXT NOT NULL DEFAULT ''", [])?
+                } catch {
+                    e => fail storage_err(e)
+                }
+            }
+            if !tbl_sql.contains("duration_mins INTEGER") {
+                try {
+                    let _ = sql.exec("ALTER TABLE tasks ADD COLUMN duration_mins INTEGER NOT NULL DEFAULT 0", [])?
+                } catch {
+                    e => fail storage_err(e)
+                }
             }
         }
         let _ = ensure_inbox()?
@@ -781,18 +877,78 @@ CREATE INDEX IF NOT EXISTS idx_completions_at ON task_completions(completed_at);
         if id_rows.is_empty() {
             fail .Storage { message: "failed to read created section id" }
         }
-        Section {
+        let rev = bump_sync_rev()?
+        let sec = Section {
             id: id_rows[0].id,
             project_id: input.project_id,
             name,
             sort_order,
             external_id: "",
         }
+        record_activity(
+            ActivityRecord {
+                rev,
+                actor: "user",
+                entity: "section",
+                entity_id: sec.id,
+                action: "section_created",
+                summary: "Created section ${sec.name}",
+                before_json: "",
+                after_json: std.json.encode<Section>(sec),
+                ts: now_ms(),
+            },
+        )?
+        sec
+    }
+
+    fn update_section(id: i64, input: UpdateSectionInput) -> Section fails { AppError } {
+        let rows = try {
+            sql.query_as<Section>(
+                "SELECT id, project_id, name, sort_order, external_id FROM sections WHERE id = ?",
+                [sql.int(id)],
+            )?
+        } catch {
+            e => fail storage_err(e)
+        }
+        if rows.is_empty() {
+            fail .NotFound { entity: "section", id }
+        }
+        let cur = rows[0].clone()
+        let next_name = validate_required_text("section name", input.name, 120u64)?
+        try {
+            let _ = sql.exec("UPDATE sections SET name = ? WHERE id = ?", [sql.text(next_name), sql.int(id)])?
+        } catch {
+            e => fail storage_err(e)
+        }
+        let rev = bump_sync_rev()?
+        let updated = Section {
+            id,
+            project_id: cur.project_id,
+            name: next_name,
+            sort_order: cur.sort_order,
+            external_id: cur.external_id,
+        }
+        record_activity(
+            ActivityRecord {
+                rev,
+                actor: "user",
+                entity: "section",
+                entity_id: id,
+                action: "section_updated",
+                summary: "Renamed section to ${updated.name}",
+                before_json: "",
+                after_json: std.json.encode<Section>(updated),
+                ts: now_ms(),
+            },
+        )?
+        updated
     }
 
     fn delete_section(id: i64) fails { AppError } {
+        let rev = bump_sync_rev()?
+        let ts = now_ms()
         let affected = try {
-            let _ = sql.exec("UPDATE tasks SET section_id = 0 WHERE section_id = ?", [sql.int(id)])?
+            let _ = sql.exec("UPDATE tasks SET section_id = 0, rev = ? WHERE section_id = ?", [sql.int(rev), sql.int(id)])?
             sql.exec("DELETE FROM sections WHERE id = ?", [sql.int(id)])?
         } catch {
             e => fail storage_err(e)
@@ -800,6 +956,7 @@ CREATE INDEX IF NOT EXISTS idx_completions_at ON task_completions(completed_at);
         if affected == 0 {
             fail .NotFound { entity: "section", id }
         }
+        record_tombstone(rev, "section", id, ts)?
     }
 
     fn list_labels() -> Vec<Label> fails { AppError } {
@@ -1017,6 +1174,8 @@ CREATE INDEX IF NOT EXISTS idx_completions_at ON task_completions(completed_at);
         let content_raw = input.content.clone()
         let prio_opt = input.priority
         let due_date_opt = input.due_date.clone()
+        let due_time_opt = input.due_time.clone()
+        let dur_opt = input.duration_mins
         let due_str_opt = input.due_string.clone()
         let recurring_val = input.is_recurring ?? false
         let project_id = input.project_id ?? inbox_id
@@ -1033,6 +1192,12 @@ CREATE INDEX IF NOT EXISTS idx_completions_at ON task_completions(completed_at);
             }
             if due_date_opt is .None {
                 due_date_opt = parsed.due_date
+            }
+            if due_time_opt is .None {
+                due_time_opt = parsed.due_time
+            }
+            if dur_opt is .None {
+                dur_opt = parsed.duration_mins
             }
             if due_str_opt is .None {
                 due_str_opt = parsed.due_string
@@ -1059,6 +1224,8 @@ CREATE INDEX IF NOT EXISTS idx_completions_at ON task_completions(completed_at);
         }
         let prio = validate_priority(prio_opt ?? 1)?
         let due_date = validate_optional_date("due_date", due_date_opt ?? "")?
+        let due_time = validate_optional_time("due_time", due_time_opt ?? "")?
+        let duration_mins = validate_duration_mins(dur_opt ?? 0)?
         let due_string = (due_str_opt ?? "").trim()
         let deadline = validate_optional_date("deadline", input.deadline)?
         let is_rec_i: i64 = if recurring_val { 1 } else { 0 }
@@ -1079,7 +1246,7 @@ CREATE INDEX IF NOT EXISTS idx_completions_at ON task_completions(completed_at);
         let p_i64: i64 = prio.to_u64().to_i64()
         let id_rows = try {
             let _ = sql.exec(
-                "INSERT INTO tasks(project_id, section_id, parent_id, content, description, priority, due_date, due_string, is_recurring, deadline, completed, completed_at, sort_order, external_id, created_at, updated_at, rev) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, '', ?, ?, ?)",
+                "INSERT INTO tasks(project_id, section_id, parent_id, content, description, priority, due_date, due_time, duration_mins, due_string, is_recurring, deadline, completed, completed_at, sort_order, external_id, created_at, updated_at, rev) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, '', ?, ?, ?)",
                 [
                     sql.int(project_id),
                     sql.int(input.section_id),
@@ -1088,6 +1255,8 @@ CREATE INDEX IF NOT EXISTS idx_completions_at ON task_completions(completed_at);
                     sql.text(description),
                     sql.int(p_i64),
                     sql.text(due_date),
+                    sql.text(due_time),
+                    sql.int(duration_mins),
                     sql.text(due_string),
                     sql.int(is_rec_i),
                     sql.text(deadline),
@@ -1153,6 +1322,14 @@ CREATE INDEX IF NOT EXISTS idx_completions_at ON task_completions(completed_at);
             .Some(d) => validate_optional_date("due_date", d)?
             .None => cur.due_date.clone()
         }
+        let next_due_time = match input.due_time {
+            .Some(tm) => validate_optional_time("due_time", tm)?
+            .None => cur.due_time.clone()
+        }
+        let next_duration = match input.duration_mins {
+            .Some(dm) => validate_duration_mins(dm)?
+            .None => cur.duration_mins
+        }
         let next_due_str = match input.due_string {
             .Some(s) => s.trim()
             .None => cur.due_string.clone()
@@ -1180,7 +1357,7 @@ CREATE INDEX IF NOT EXISTS idx_completions_at ON task_completions(completed_at);
         }
         try {
             let _ = sql.exec(
-                "UPDATE tasks SET project_id = ?, section_id = ?, parent_id = ?, content = ?, description = ?, priority = ?, due_date = ?, due_string = ?, is_recurring = ?, deadline = ?, completed = ?, completed_at = ?, updated_at = ?, rev = ? WHERE id = ?",
+                "UPDATE tasks SET project_id = ?, section_id = ?, parent_id = ?, content = ?, description = ?, priority = ?, due_date = ?, due_time = ?, duration_mins = ?, due_string = ?, is_recurring = ?, deadline = ?, completed = ?, completed_at = ?, updated_at = ?, rev = ? WHERE id = ?",
                 [
                     sql.int(next_project),
                     sql.int(next_section),
@@ -1189,6 +1366,8 @@ CREATE INDEX IF NOT EXISTS idx_completions_at ON task_completions(completed_at);
                     sql.text(next_desc),
                     sql.int(next_prio),
                     sql.text(next_due),
+                    sql.text(next_due_time),
+                    sql.int(next_duration),
                     sql.text(next_due_str),
                     sql.int(next_rec),
                     sql.text(next_deadline),
@@ -1683,7 +1862,7 @@ CREATE INDEX IF NOT EXISTS idx_completions_at ON task_completions(completed_at);
                 let comp_i: i64 = if prev.completed { 1 } else { 0 }
                 try {
                     let _ = sql.exec(
-                        "UPDATE tasks SET project_id = ?, section_id = ?, parent_id = ?, content = ?, description = ?, priority = ?, due_date = ?, due_string = ?, is_recurring = ?, deadline = ?, completed = ?, completed_at = ?, sort_order = ?, updated_at = ?, rev = ? WHERE id = ?",
+                        "UPDATE tasks SET project_id = ?, section_id = ?, parent_id = ?, content = ?, description = ?, priority = ?, due_date = ?, due_time = ?, duration_mins = ?, due_string = ?, is_recurring = ?, deadline = ?, completed = ?, completed_at = ?, sort_order = ?, updated_at = ?, rev = ? WHERE id = ?",
                         [
                             sql.int(prev.project_id),
                             sql.int(prev.section_id),
@@ -1692,6 +1871,8 @@ CREATE INDEX IF NOT EXISTS idx_completions_at ON task_completions(completed_at);
                             sql.text(prev.description),
                             sql.int(prev.priority),
                             sql.text(prev.due_date),
+                            sql.text(prev.due_time),
+                            sql.int(prev.duration_mins),
                             sql.text(prev.due_string),
                             sql.int(rec_i),
                             sql.text(prev.deadline),
@@ -1716,7 +1897,7 @@ CREATE INDEX IF NOT EXISTS idx_completions_at ON task_completions(completed_at);
                 let comp_i: i64 = if prev.completed { 1 } else { 0 }
                 try {
                     let _ = sql.exec(
-                        "INSERT OR REPLACE INTO tasks(id, project_id, section_id, parent_id, content, description, priority, due_date, due_string, is_recurring, deadline, completed, completed_at, sort_order, external_id, created_at, updated_at, rev) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?)",
+                        "INSERT OR REPLACE INTO tasks(id, project_id, section_id, parent_id, content, description, priority, due_date, due_time, duration_mins, due_string, is_recurring, deadline, completed, completed_at, sort_order, external_id, created_at, updated_at, rev) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?)",
                         [
                             sql.int(prev.id),
                             sql.int(prev.project_id),
@@ -1726,6 +1907,8 @@ CREATE INDEX IF NOT EXISTS idx_completions_at ON task_completions(completed_at);
                             sql.text(prev.description),
                             sql.int(prev.priority),
                             sql.text(prev.due_date),
+                            sql.text(prev.due_time),
+                            sql.int(prev.duration_mins),
                             sql.text(prev.due_string),
                             sql.int(rec_i),
                             sql.text(prev.deadline),
@@ -1982,5 +2165,175 @@ CREATE INDEX IF NOT EXISTS idx_completions_at ON task_completions(completed_at);
             out.push("\n")
         }
         out
+    }
+
+    fn list_filters() -> Vec<SavedFilter> fails { AppError } {
+        try {
+            sql.query_as<SavedFilter>(
+                "SELECT id, name, query, color, is_favorite, sort_order FROM filters ORDER BY sort_order ASC, id ASC",
+                [],
+            )?
+        } catch {
+            e => fail storage_err(e)
+        }
+    }
+
+    fn create_filter(input: CreateFilterInput) -> SavedFilter fails { AppError } {
+        let name = validate_required_text("filter name", input.name, 80u64)?
+        let query = validate_required_text("filter query", input.query, 400u64)?
+        let _ = parse_filter_query(query)?
+        let color = if input.color.trim().is_empty() { "blue" } else { input.color.trim() }
+        let fav: i64 = if input.is_favorite { 1 } else { 0 }
+        let sort_order = try {
+            let rows = sql.query_as<CountRow>("SELECT COALESCE(MAX(sort_order), 0) + 10 AS n FROM filters", [])?
+            if rows.is_empty() { 10 } else { rows[0].n }
+        } catch {
+            e => fail storage_err(e)
+        }
+        let id_rows = try {
+            let _ = sql.exec(
+                "INSERT INTO filters(name, query, color, is_favorite, sort_order) VALUES(?, ?, ?, ?, ?)",
+                [sql.text(name), sql.text(query), sql.text(color), sql.int(fav), sql.int(sort_order)],
+            )?
+            sql.query_as<IdRow>("SELECT last_insert_rowid() AS id", [])?
+        } catch {
+            e => fail storage_err(e)
+        }
+        if id_rows.is_empty() {
+            fail .Storage { message: "failed to read created filter id" }
+        }
+        let _ = bump_sync_rev()?
+        SavedFilter {
+            id: id_rows[0].id,
+            name,
+            query,
+            color,
+            is_favorite: fav,
+            sort_order,
+        }
+    }
+
+    fn update_filter(id: i64, input: UpdateFilterInput) -> SavedFilter fails { AppError } {
+        let rows = try {
+            sql.query_as<SavedFilter>(
+                "SELECT id, name, query, color, is_favorite, sort_order FROM filters WHERE id = ?",
+                [sql.int(id)],
+            )?
+        } catch {
+            e => fail storage_err(e)
+        }
+        if rows.is_empty() {
+            fail .NotFound { entity: "filter", id }
+        }
+        let cur = rows[0].clone()
+        let next_name = match input.name {
+            .Some(n) => validate_required_text("filter name", n, 80u64)?
+            .None => cur.name.clone()
+        }
+        let next_query = match input.query {
+            .Some(q) => {
+                let tq = validate_required_text("filter query", q, 400u64)?
+                let _ = parse_filter_query(tq)?
+                tq
+            }
+            .None => cur.query.clone()
+        }
+        let next_color = match input.color {
+            .Some(c) => if c.trim().is_empty() { cur.color.clone() } else { c.trim() }
+            .None => cur.color.clone()
+        }
+        let next_fav: i64 = match input.is_favorite {
+            .Some(f) => if f { 1 } else { 0 }
+            .None => cur.is_favorite
+        }
+        try {
+            let _ = sql.exec(
+                "UPDATE filters SET name = ?, query = ?, color = ?, is_favorite = ? WHERE id = ?",
+                [sql.text(next_name), sql.text(next_query), sql.text(next_color), sql.int(next_fav), sql.int(id)],
+            )?
+        } catch {
+            e => fail storage_err(e)
+        }
+        let _ = bump_sync_rev()?
+        SavedFilter {
+            id,
+            name: next_name,
+            query: next_query,
+            color: next_color,
+            is_favorite: next_fav,
+            sort_order: cur.sort_order,
+        }
+    }
+
+    fn delete_filter(id: i64) fails { AppError } {
+        let rev = bump_sync_rev()?
+        let affected = try {
+            sql.exec("DELETE FROM filters WHERE id = ?", [sql.int(id)])?
+        } catch {
+            e => fail storage_err(e)
+        }
+        if affected == 0 {
+            fail .NotFound { entity: "filter", id }
+        }
+        record_tombstone(rev, "filter", id, now_ms())?
+    }
+
+    fn filter_tasks(query: str) -> Vec<TaskView> fails { AppError } {
+        let prog = parse_filter_query(query)?
+        let today = today_date()
+        let today_s = std.time.format_date(today)
+        let projs = load_project_views()?
+        let pmap: Map<i64, str> = Map.new()
+        for p in projs {
+            pmap.insert(p.id, p.name.clone())
+        }
+        let all = load_all_task_views()?
+        let out: Vec<TaskView> = []
+        for t in all {
+            let pname = pmap.get_cloned(t.project_id) ?? "Inbox"
+            if eval_filter(prog, t, pname, today, today_s) {
+                out.push(t.clone())
+            }
+        }
+        out
+    }
+
+    fn calendar_token() -> CalendarTokenInfo fails { AppError } {
+        let tok = load_or_create_calendar_token()?
+        CalendarTokenInfo {
+            url: "/api/calendar/$tok.ics",
+            token: tok,
+        }
+    }
+
+    fn rotate_calendar_token() -> CalendarTokenInfo fails { AppError } {
+        let rev = bump_sync_rev()?
+        let tok = generate_secret_hex((now_ms().to_u64() + 1u64) ^ (rev.to_u64() * 0x9E37_79B9u64))?
+        try {
+            let _ = sql.exec(
+                "INSERT OR REPLACE INTO settings(key, val) VALUES('calendar_token', ?)",
+                [sql.text(tok)],
+            )?
+        } catch {
+            e => fail storage_err(e)
+        }
+        CalendarTokenInfo {
+            url: "/api/calendar/$tok.ics",
+            token: tok,
+        }
+    }
+
+    fn calendar_ics_for_token(token: str) -> str fails { AppError } {
+        let expected = load_or_create_calendar_token()?
+        if token.is_empty() || !constant_time_eq(token, expected) {
+            fail .NotFound { entity: "calendar", id: 0 }
+        }
+        let tasks = load_all_task_views()?
+        let projects = load_project_views()?
+        let ts = std.time.Timestamp { ns: std.time.wall_ns() }
+        let dt = std.time.utc(ts)
+        let d_compact = std.time.format_date(dt.date).replace("-", "")
+        let dtstamp = "${d_compact}T000000Z"
+        render_calendar_ics(tasks.view_of(), projects.view_of(), dtstamp)
     }
 }

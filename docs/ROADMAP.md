@@ -1,6 +1,6 @@
 # Bloodist — Audit, 100x Vision & Upgrade Roadmap
 
-> Status: Sprint 1 Complete (awaiting commit gate) — ready for Sprint 2.
+> Status: Sprint 2 Complete (awaiting commit gate) — ready for Sprint 3.
 
 ## Phase 1: Codebase Audit
 
@@ -83,7 +83,7 @@
 4. **Outbound Webhooks Policy:** Allow Tailnet/localhost targets AND HTTPS external URLs, signed with per-webhook HMAC-SHA256 secrets and bounded timeouts/retries.
 
 ### Sprint Progress
-- [x] **Sprint 1:** Auth Hardening, Activity/Undo Log, Delta Sync & Verification Core *(complete, awaiting commit gate)*
-- [ ] **Sprint 2:** Power Productivity — Due Times, Filter DSL, Sections/Kanban & Live `.ics` Feed
+- [x] **Sprint 1:** Auth Hardening, Activity/Undo Log, Delta Sync & Verification Core *(committed `76edf50`)*
+- [x] **Sprint 2:** Power Productivity — Due Times, Filter DSL, Sections/Kanban & Live `.ics` Feed *(complete, awaiting commit gate)*
 - [ ] **Sprint 3:** Agent-Native 100x — MCP Resources/Prompts, Daily Briefing, Attribution & Webhooks
 - [ ] **Sprint 4:** Native Client `v0.4.0` Rollout, CI Pipeline & Isolated Sandbox Simulation

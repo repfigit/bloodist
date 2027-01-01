@@ -46,6 +46,15 @@ priv const ROUTE_ACTIVITY: u32 = 41u32
 priv const ROUTE_UNDO: u32 = 42u32
 priv const ROUTE_STATS: u32 = 43u32
 priv const ROUTE_EXPORT: u32 = 44u32
+priv const ROUTE_SECTIONS_UPDATE: u32 = 45u32
+priv const ROUTE_FILTERS_LIST: u32 = 46u32
+priv const ROUTE_FILTERS_CREATE: u32 = 47u32
+priv const ROUTE_FILTERS_UPDATE: u32 = 48u32
+priv const ROUTE_FILTERS_DELETE: u32 = 49u32
+priv const ROUTE_TASKS_FILTER: u32 = 50u32
+priv const ROUTE_CALENDAR_TOKEN: u32 = 51u32
+priv const ROUTE_CALENDAR_ROTATE: u32 = 52u32
+priv const ROUTE_CALENDAR_ICS: u32 = 53u32
 
 priv const ANDROID_VERSION_CODE: i64 = 8
 priv const ANDROID_VERSION_NAME: str = "0.3.0"
@@ -96,7 +105,10 @@ priv fn query_param(req: http.Request, key: str) -> str {
     let prefix = "$key="
     for part in q.split("&") {
         if part.starts_with(prefix) {
-            return part[prefix.len()..part.len()].clone()
+            let raw_val = part[prefix.len()..part.len()].clone()
+            let decoded = ""
+            std.enc.push_percent_decode_form_lossy(mut decoded, raw_val)
+            return decoded
         }
     }
     ""
@@ -308,12 +320,92 @@ priv fn handle_api(req: http.Request) -> http.Response needs { TodoStore, http.S
                 e => app_error_response(e)
             }
         }
+        ROUTE_SECTIONS_UPDATE => {
+            let input = try { req.json<UpdateSectionInput>()? } catch {
+                http.Answered { answer } => return move answer
+            }
+            try {
+                let id = parse_id_param(req)?
+                let s = TodoStore.update_section(id, input)?
+                broadcast_sync("section_updated", s.id)
+                http.Response.json<Section>(200u16, s)
+            } catch {
+                e => app_error_response(e)
+            }
+        }
         ROUTE_SECTIONS_DELETE => {
             try {
                 let id = parse_id_param(req)?
                 TodoStore.delete_section(id)?
                 broadcast_sync("section_deleted", id)
                 http.Response.no_content()
+            } catch {
+                e => app_error_response(e)
+            }
+        }
+        ROUTE_FILTERS_LIST => {
+            try {
+                http.Response.json<Vec<SavedFilter>>(200u16, TodoStore.list_filters()?)
+            } catch {
+                e => app_error_response(e)
+            }
+        }
+        ROUTE_FILTERS_CREATE => {
+            let input = try { req.json<CreateFilterInput>()? } catch {
+                http.Answered { answer } => return move answer
+            }
+            try {
+                let f = TodoStore.create_filter(input)?
+                broadcast_sync("filter_created", f.id)
+                http.Response.json<SavedFilter>(201u16, f)
+            } catch {
+                e => app_error_response(e)
+            }
+        }
+        ROUTE_FILTERS_UPDATE => {
+            let input = try { req.json<UpdateFilterInput>()? } catch {
+                http.Answered { answer } => return move answer
+            }
+            try {
+                let id = parse_id_param(req)?
+                let f = TodoStore.update_filter(id, input)?
+                broadcast_sync("filter_updated", f.id)
+                http.Response.json<SavedFilter>(200u16, f)
+            } catch {
+                e => app_error_response(e)
+            }
+        }
+        ROUTE_FILTERS_DELETE => {
+            try {
+                let id = parse_id_param(req)?
+                TodoStore.delete_filter(id)?
+                broadcast_sync("filter_deleted", id)
+                http.Response.no_content()
+            } catch {
+                e => app_error_response(e)
+            }
+        }
+        ROUTE_TASKS_FILTER => {
+            let q = query_param(req, "q")
+            try {
+                http.Response.json<Vec<TaskView>>(200u16, TodoStore.filter_tasks(q)?)
+                    .with_header("Cache-Control", "no-store")
+            } catch {
+                e => app_error_response(e)
+            }
+        }
+        ROUTE_CALENDAR_TOKEN => {
+            try {
+                http.Response.json<CalendarTokenInfo>(200u16, TodoStore.calendar_token()?)
+                    .with_header("Cache-Control", "no-store")
+            } catch {
+                e => app_error_response(e)
+            }
+        }
+        ROUTE_CALENDAR_ROTATE => {
+            try {
+                http.Response.json<CalendarTokenInfo>(200u16, TodoStore.rotate_calendar_token()?)
+                    .with_header("Cache-Control", "no-store")
             } catch {
                 e => app_error_response(e)
             }
@@ -565,13 +657,22 @@ pub layer TodoExchange(apk_path: str, linux_dir: str, apple_dir: str, windows_di
         b.add(.Delete, "/api/projects/{id}", ROUTE_PROJECTS_DELETE)?
         b.add(.Get, "/api/sections", ROUTE_SECTIONS_LIST)?
         b.add(.Post, "/api/sections", ROUTE_SECTIONS_CREATE)?
+        b.add(.Patch, "/api/sections/{id}", ROUTE_SECTIONS_UPDATE)?
         b.add(.Delete, "/api/sections/{id}", ROUTE_SECTIONS_DELETE)?
+        b.add(.Get, "/api/filters", ROUTE_FILTERS_LIST)?
+        b.add(.Post, "/api/filters", ROUTE_FILTERS_CREATE)?
+        b.add(.Patch, "/api/filters/{id}", ROUTE_FILTERS_UPDATE)?
+        b.add(.Delete, "/api/filters/{id}", ROUTE_FILTERS_DELETE)?
+        b.add(.Get, "/api/calendar/token", ROUTE_CALENDAR_TOKEN)?
+        b.add(.Post, "/api/calendar/token/rotate", ROUTE_CALENDAR_ROTATE)?
+        b.add(.Get, "/api/calendar/{token}", ROUTE_CALENDAR_ICS)?
         b.add(.Get, "/api/labels", ROUTE_LABELS_LIST)?
         b.add(.Post, "/api/labels", ROUTE_LABELS_CREATE)?
         b.add(.Patch, "/api/labels/{id}", ROUTE_LABELS_UPDATE)?
         b.add(.Delete, "/api/labels/{id}", ROUTE_LABELS_DELETE)?
         b.add(.Get, "/api/tasks", ROUTE_TASKS_LIST)?
         b.add(.Post, "/api/tasks", ROUTE_TASKS_CREATE)?
+        b.add(.Get, "/api/tasks/filter", ROUTE_TASKS_FILTER)?
         b.add(.Post, "/api/tasks/reorder", ROUTE_TASKS_REORDER)?
         b.add(.Get, "/api/tasks/{id}", ROUTE_TASKS_GET)?
         b.add(.Patch, "/api/tasks/{id}", ROUTE_TASKS_UPDATE)?
@@ -685,6 +786,23 @@ pub layer TodoExchange(apk_path: str, linux_dir: str, apple_dir: str, windows_di
                     },
                 ),
             )
+        }
+        if req.route_id() == ROUTE_CALENDAR_ICS {
+            let raw_param = req.param(0u64) ?? ""
+            if !raw_param.ends_with(".ics") || raw_param.len() <= 4u64 {
+                return .Reply(http.Response.error_json(404u16, "not_found", "calendar feed not found"))
+            }
+            let tok = raw_param[0..raw_param.len() - 4u64].clone()
+            let resp = try {
+                let ics = TodoStore.calendar_ics_for_token(tok)?
+                http.Response.text(200u16, move ics)
+                    .with_content_type("text/calendar; charset=utf-8")
+                    .with_header("Content-Disposition", "inline; filename=\"bloodist.ics\"")
+                    .with_header("Cache-Control", "no-cache")
+            } catch {
+                e => app_error_response(e)
+            }
+            return .Reply(resp)
         }
         if req.route_id() == ROUTE_HEALTH {
             let auth_on = !ApiAuth.required_token().is_empty()

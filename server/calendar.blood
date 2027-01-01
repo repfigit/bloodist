@@ -1,0 +1,110 @@
+namespace todo
+
+priv fn ics_escape(raw: str) -> str {
+    raw.replace("\\", "\\\\")
+        .replace("\r\n", "\\n")
+        .replace("\n", "\\n")
+        .replace(";", "\\;")
+        .replace(",", "\\,")
+}
+
+priv fn ics_date_compact(iso: str) -> str {
+    iso.replace("-", "")
+}
+
+priv fn ics_pad2(n: i64) -> str {
+    if n < 10 { "0$n" } else { "$n" }
+}
+
+priv fn ics_priority(prio: i64) -> str {
+    match prio {
+        4 => "1"
+        3 => "3"
+        2 => "5"
+        _ => "9"
+    }
+}
+
+priv fn ics_end_time(due_date: str, due_time: str, duration_mins: i64) -> (str, str) {
+    let dur = if duration_mins > 0 { duration_mins } else { 30 }
+    let hh = std.num.parse_i64(due_time[0..2].clone()) catch {
+        std.Malformed { .. } | std.Overflow { .. } => 9
+    }
+    let mm = std.num.parse_i64(due_time[3..5].clone()) catch {
+        std.Malformed { .. } | std.Overflow { .. } => 0
+    }
+    let total_mins = hh * 60 + mm + dur
+    let day_carry = total_mins / 1440
+    let rem = total_mins % 1440
+    let end_h = rem / 60
+    let end_m = rem % 60
+    let end_date = if day_carry > 0 {
+        let parsed = std.time.parse_date(due_date) catch {
+            std.Malformed { .. } => return (due_date.clone(), "${ics_pad2(end_h)}${ics_pad2(end_m)}00")
+        }
+        std.time.format_date(std.time.add_days(parsed, day_carry))
+    } else {
+        due_date.clone()
+    }
+    (end_date, "${ics_pad2(end_h)}${ics_pad2(end_m)}00")
+}
+
+/// Renders an RFC 5545 iCalendar (`.ics`) feed of all open scheduled tasks.
+pub fn render_calendar_ics(tasks: [TaskView], projects: [ProjectView], dtstamp_utc: str) -> str {
+    let pmap: Map<i64, str> = Map.new()
+    for p in projects {
+        pmap.insert(p.id, p.name.clone())
+    }
+    let out = "BEGIN:VCALENDAR\r\n"
+    out.push("VERSION:2.0\r\n")
+    out.push("PRODID:-//Bloodist//Personal Task Engine//EN\r\n")
+    out.push("CALSCALE:GREGORIAN\r\n")
+    out.push("METHOD:PUBLISH\r\n")
+    out.push("X-WR-CALNAME:Bloodist Tasks\r\n")
+
+    for t in tasks {
+        if t.completed || t.due_date.is_empty() {
+            continue
+        }
+        let pname = pmap.get_cloned(t.project_id) ?? "Inbox"
+        let prefix = if t.priority == 4 { "[P1] " } else if t.priority == 3 { "[P2] " } else { "" }
+        let summary = ics_escape("$prefix${t.content}")
+
+        out.push("BEGIN:VEVENT\r\n")
+        out.push("UID:bloodist-task-${t.id}@bloodist\r\n")
+        out.push("DTSTAMP:$dtstamp_utc\r\n")
+        if t.due_time.is_empty() {
+            let start_c = ics_date_compact(t.due_date)
+            let next_day = try {
+                let d = std.time.parse_date(t.due_date)?
+                std.time.format_date(std.time.add_days(d, 1))
+            } catch {
+                std.Malformed { .. } => t.due_date.clone()
+            }
+            let end_c = ics_date_compact(next_day)
+            out.push("DTSTART;VALUE=DATE:$start_c\r\n")
+            out.push("DTEND;VALUE=DATE:$end_c\r\n")
+        } else {
+            let start_c = ics_date_compact(t.due_date)
+            let start_t = "${t.due_time[0..2]}${t.due_time[3..5]}00"
+            let (end_d, end_t) = ics_end_time(t.due_date, t.due_time, t.duration_mins)
+            let end_c = ics_date_compact(end_d)
+            out.push("DTSTART:${start_c}T${start_t}\r\n")
+            out.push("DTEND:${end_c}T${end_t}\r\n")
+        }
+        out.push("SUMMARY:$summary\r\n")
+        if !t.description.is_empty() {
+            out.push("DESCRIPTION:${ics_escape(t.description)}\r\n")
+        }
+        let cats: Vec<str> = [ics_escape(pname)]
+        for l in t.labels {
+            cats.push(ics_escape(l))
+        }
+        out.push("CATEGORIES:${std.text.join(cats, ",")}\r\n")
+        out.push("PRIORITY:${ics_priority(t.priority)}\r\n")
+        out.push("END:VEVENT\r\n")
+    }
+
+    out.push("END:VCALENDAR\r\n")
+    out
+}

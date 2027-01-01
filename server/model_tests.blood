@@ -241,3 +241,73 @@ test "verify: parse_quick_add preserves invariants on arbitrary generated inputs
         ok_content && ok_prio && ok_due
     }
 }
+
+test "verify: filter DSL obeys boolean algebra laws (double negation, De Morgan, commutativity)" {
+    let atoms: Vec<str> = ["today", "overdue", "no date", "has time", "p1", "p2", "p4", "#Work", "@urgent", "open"]
+    verify.property(name: "filter_boolean_laws", seed: 404u64, trials: 160u64) { mut t =>
+        let today = std.time.parse_date("2026-06-15") catch {
+            std.Malformed { .. } => return false
+        }
+        let today_s = "2026-06-15"
+        let due_choices: Vec<str> = ["", "2026-06-14", "2026-06-15", "2026-06-20"]
+        let time_choices: Vec<str> = ["", "09:00", "14:30"]
+        let proj_choices: Vec<str> = ["Inbox", "Work", "Home"]
+        let task = TaskView {
+            id: 1,
+            project_id: 1,
+            section_id: 0,
+            parent_id: 0,
+            content: "Review report",
+            description: "",
+            priority: (t.uint_span(1u64, 4u64)).to_i64(),
+            priority_code: "P4",
+            due_date: due_choices[t.pick(due_choices.len())].clone(),
+            due_time: time_choices[t.pick(time_choices.len())].clone(),
+            duration_mins: 0,
+            due_string: "",
+            is_recurring: t.pick(2u64) == 1u64,
+            deadline: "",
+            completed: t.pick(2u64) == 1u64,
+            completed_at: 0,
+            sort_order: 0,
+            labels: if t.pick(2u64) == 1u64 { ["urgent"] } else { [] },
+            created_at: 0,
+            updated_at: 0,
+        }
+        let pname = proj_choices[t.pick(proj_choices.len())].clone()
+        let a = atoms[t.pick(atoms.len())]
+        let b = atoms[t.pick(atoms.len())]
+        let p_a = parse_filter_query(a) catch { AppError.InvalidInput { .. } | AppError.NotFound { .. } | AppError.Unauthorized | AppError.Storage { .. } => return false }
+        let p_nna = parse_filter_query("!!($a)") catch { AppError.InvalidInput { .. } | AppError.NotFound { .. } | AppError.Unauthorized | AppError.Storage { .. } => return false }
+        let p_ab = parse_filter_query("($a) & ($b)") catch { AppError.InvalidInput { .. } | AppError.NotFound { .. } | AppError.Unauthorized | AppError.Storage { .. } => return false }
+        let p_ba = parse_filter_query("($b) & ($a)") catch { AppError.InvalidInput { .. } | AppError.NotFound { .. } | AppError.Unauthorized | AppError.Storage { .. } => return false }
+        let p_nab = parse_filter_query("!(($a) & ($b))") catch { AppError.InvalidInput { .. } | AppError.NotFound { .. } | AppError.Unauthorized | AppError.Storage { .. } => return false }
+        let p_na_or_nb = parse_filter_query("(!($a)) | (!($b))") catch { AppError.InvalidInput { .. } | AppError.NotFound { .. } | AppError.Unauthorized | AppError.Storage { .. } => return false }
+
+        let va = eval_filter(p_a, task, pname, today, today_s)
+        let vnna = eval_filter(p_nna, task, pname, today, today_s)
+        let vab = eval_filter(p_ab, task, pname, today, today_s)
+        let vba = eval_filter(p_ba, task, pname, today, today_s)
+        let vnab = eval_filter(p_nab, task, pname, today, today_s)
+        let vdm = eval_filter(p_na_or_nb, task, pname, today, today_s)
+        va == vnna && vab == vba && vnab == vdm
+    }
+}
+
+test "verify: parse_time_token always yields valid HH:MM" {
+    verify.property(name: "time_token_valid", seed: 505u64, trials: 160u64) { mut t =>
+        let hh = t.uint_span(1u64, 12u64)
+        let mm = t.uint_span(0u64, 59u64)
+        let suffix = if t.pick(2u64) == 0u64 { "am" } else { "pm" }
+        let mm_s = if mm < 10u64 { "0$mm" } else { "$mm" }
+        let raw = "$hh:$mm_s$suffix"
+        let .Some(parsed) = parse_time_token(raw) else { return false }
+        let ok: bool = try {
+            let _ = validate_optional_time("due_time", parsed)?
+            true
+        } catch {
+            AppError.InvalidInput { .. } | AppError.NotFound { .. } | AppError.Unauthorized | AppError.Storage { .. } => false
+        }
+        ok
+    }
+}
