@@ -174,6 +174,14 @@ todo.example.com {
 ```
 *(If using Nginx, add `proxy_buffering off;` and `proxy_read_timeout 3600s;` on `/api/events` so SSE frames flush immediately.)*
 
+#### Subscribing to the Live `.ics` Calendar Feed (Tailnet vs. Cloud Calendars)
+- **Private Tailnet (`tailscale serve`):** Works directly with **local calendar apps on your Tailscale-connected devices** — **Apple Calendar** (macOS/iOS), **Thunderbird / GNOME Calendar / Evolution** (Linux), **ICSx5** (Android), and **Outlook / Thunderbird** (Windows). Your task titles never leave your tailnet.
+- **Cloud Calendars (Google Calendar, Proton Calendar):** Because Google and Proton fetch `.ics` URLs from their own cloud servers, they cannot reach a private `*.ts.net` tailnet address. To subscribe from Google or Proton Calendar, either serve Bloodist behind a public domain (Option B) **or** expose **only** the `/api/calendar/` path via a path-scoped **Tailscale Funnel** (keeping `/`, `/api/*`, and `/mcp` 100% private on your tailnet):
+  ```sh
+  sudo tailscale funnel --bg --https=8443 --set-path=/api/calendar http://127.0.0.1:18095/api/calendar
+  ```
+  Then subscribe using `https://<your-node>.ts.net:8443/api/calendar/<token>.ics` (protected by the 192-bit revocable secret token; rotate anytime from **Calendar Feed (.ics)** in the Web UI or `todo calendar --rotate`).
+
 ---
 
 ## Importing Your Existing Todoist Data

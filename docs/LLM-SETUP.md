@@ -118,6 +118,7 @@ systemctl --user enable --now todo-app.service
   ```bash
   sudo tailscale serve --bg --https=8095 http://127.0.0.1:18095
   ```
+  *(Note on `.ics` calendar feeds: on a private tailnet, local device apps like Apple Calendar, Thunderbird, GNOME Calendar, and Android ICSx5 can subscribe directly. Cloud calendars like **Google Calendar** and **Proton Calendar** fetch from cloud servers and require either a public Caddy/Nginx domain or a path-scoped Tailscale Funnel exposing only `/api/calendar/`: `sudo tailscale funnel --bg --https=8443 --set-path=/api/calendar http://127.0.0.1:18095/api/calendar`.)*
 - **Caddy reverse proxy:**
   ```caddyfile
   todo.example.com {
