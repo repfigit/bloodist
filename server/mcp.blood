@@ -25,9 +25,12 @@ priv struct McpAddArgs {
     priv content: str
     priv description: str = ""
     priv project_id: Option<i64> = .None
+    priv section_id: i64 = 0
     priv parent_id: i64 = 0
     priv priority: Option<i64> = .None
     priv due_date: Option<str> = .None
+    priv due_time: Option<str> = .None
+    priv duration_mins: Option<i64> = .None
     priv due_string: Option<str> = .None
     priv is_recurring: Option<bool> = .None
     priv deadline: str = ""
@@ -41,12 +44,31 @@ priv struct McpUpdateArgs {
     priv content: Option<str> = .None
     priv description: Option<str> = .None
     priv project_id: Option<i64> = .None
+    priv section_id: Option<i64> = .None
     priv priority: Option<i64> = .None
     priv due_date: Option<str> = .None
+    priv due_time: Option<str> = .None
+    priv duration_mins: Option<i64> = .None
     priv due_string: Option<str> = .None
     priv is_recurring: Option<bool> = .None
     priv deadline: Option<str> = .None
     priv labels: Option<Vec<str>> = .None
+}
+
+@derive(std.Json)
+priv struct McpFilterArgs {
+    priv q: str
+}
+
+@derive(Copy, std.Json)
+priv struct McpActivityArgs {
+    priv limit: i64 = 25
+}
+
+@derive(std.Json)
+priv struct McpSectionArgs {
+    priv project_id: Option<i64> = .None
+    priv create_name: str = ""
 }
 
 @derive(std.Json)
@@ -128,17 +150,64 @@ priv fn tool_err(id_raw: str, message: str) -> http.Response {
 
 priv fn mcp_tools_catalog_json() -> str {
     r##"{"tools":[
-  {"name":"todo_list","description":"List tasks filtered by Todoist view (today, inbox, upcoming, completed, all, open), project_id, label, or search query q.","inputSchema":{"type":"object","properties":{"view":{"type":"string","enum":["today","inbox","upcoming","open","completed","all"],"default":"today"},"project_id":{"type":"integer"},"label":{"type":"string"},"q":{"type":"string"}}}},
+  {"name":"todo_list","description":"List tasks filtered by view (today, inbox, upcoming, completed, all, open), project_id, label, or search query q.","inputSchema":{"type":"object","properties":{"view":{"type":"string","enum":["today","inbox","upcoming","open","completed","all"],"default":"today"},"project_id":{"type":"integer"},"label":{"type":"string"},"q":{"type":"string"}}}},
+  {"name":"todo_filter","description":"Query tasks using the Bloodist boolean Filter DSL (e.g. '(today | overdue) & p1', '7 days & #Work & !@waiting', 'no date', 'has time').","inputSchema":{"type":"object","properties":{"q":{"type":"string","description":"Filter DSL expression"}},"required":["q"]}},
+  {"name":"todo_briefing","description":"Get a structured daily briefing: counts, completion streak stats, overdue tasks, tasks due today, upcoming 7 days, untriaged inbox items, and recent activity.","inputSchema":{"type":"object","properties":{}}},
+  {"name":"todo_activity","description":"Read recent audit/activity log entries (with actor attribution and sync_rev).","inputSchema":{"type":"object","properties":{"limit":{"type":"integer","default":25,"minimum":1,"maximum":200}}}},
+  {"name":"todo_undo","description":"Undo the most recent reversible mutation in the activity log (create/update/complete/reopen/delete).","inputSchema":{"type":"object","properties":{}}},
   {"name":"todo_get","description":"Get full details and comments for a single task by ID.","inputSchema":{"type":"object","properties":{"id":{"type":"integer"}},"required":["id"]}},
-  {"name":"todo_add","description":"Create a task. Supports Todoist quick-add NLP in content by default (e.g. 'Pay rent tomorrow p1 #Finance @bills every month').","inputSchema":{"type":"object","properties":{"content":{"type":"string"},"description":{"type":"string"},"project_id":{"type":"integer"},"parent_id":{"type":"integer"},"priority":{"type":"integer","minimum":1,"maximum":4,"description":"4=P1 urgent, 3=P2 high, 2=P3 medium, 1=P4 normal"},"due_date":{"type":"string","description":"YYYY-MM-DD"},"due_string":{"type":"string","description":"Recurrence rule e.g. 'every week' or 'every 1st Mar'"},"is_recurring":{"type":"boolean"},"deadline":{"type":"string","description":"YYYY-MM-DD"},"labels":{"type":"array","items":{"type":"string"}},"quick_add":{"type":"boolean","default":true}},"required":["content"]}},
-  {"name":"todo_update","description":"Update fields on an existing task (content, description, project_id, priority 1-4, due_date YYYY-MM-DD, recurrence, deadline, labels).","inputSchema":{"type":"object","properties":{"id":{"type":"integer"},"content":{"type":"string"},"description":{"type":"string"},"project_id":{"type":"integer"},"priority":{"type":"integer","minimum":1,"maximum":4},"due_date":{"type":"string"},"due_string":{"type":"string"},"is_recurring":{"type":"boolean"},"deadline":{"type":"string"},"labels":{"type":"array","items":{"type":"string"}}},"required":["id"]}},
-  {"name":"todo_complete","description":"Complete a task by ID. If the task is recurring, advances due_date to the next occurrence instead of closing it.","inputSchema":{"type":"object","properties":{"id":{"type":"integer"}},"required":["id"]}},
+  {"name":"todo_add","description":"Create a task. Supports quick-add NLP by default (e.g. 'Dentist tomorrow at 2:30pm for 45m p1 #Health @errands').","inputSchema":{"type":"object","properties":{"content":{"type":"string"},"description":{"type":"string"},"project_id":{"type":"integer"},"section_id":{"type":"integer"},"parent_id":{"type":"integer"},"priority":{"type":"integer","minimum":1,"maximum":4,"description":"4=P1 urgent, 3=P2 high, 2=P3 medium, 1=P4 normal"},"due_date":{"type":"string","description":"YYYY-MM-DD"},"due_time":{"type":"string","description":"HH:MM (24-hour)"},"duration_mins":{"type":"integer","minimum":0,"maximum":1440},"due_string":{"type":"string","description":"Recurrence rule e.g. 'every week' or 'every 1st Mar'"},"is_recurring":{"type":"boolean"},"deadline":{"type":"string","description":"YYYY-MM-DD"},"labels":{"type":"array","items":{"type":"string"}},"quick_add":{"type":"boolean","default":true}},"required":["content"]}},
+  {"name":"todo_update","description":"Update fields on an existing task (content, description, project_id, section_id, priority 1-4, due_date, due_time, duration_mins, recurrence, deadline, labels).","inputSchema":{"type":"object","properties":{"id":{"type":"integer"},"content":{"type":"string"},"description":{"type":"string"},"project_id":{"type":"integer"},"section_id":{"type":"integer"},"priority":{"type":"integer","minimum":1,"maximum":4},"due_date":{"type":"string"},"due_time":{"type":"string"},"duration_mins":{"type":"integer","minimum":0,"maximum":1440},"due_string":{"type":"string"},"is_recurring":{"type":"boolean"},"deadline":{"type":"string"},"labels":{"type":"array","items":{"type":"string"}}},"required":["id"]}},
+  {"name":"todo_complete","description":"Complete a task by ID. If recurring, advances due_date to the next occurrence and logs completion history.","inputSchema":{"type":"object","properties":{"id":{"type":"integer"}},"required":["id"]}},
   {"name":"todo_reopen","description":"Reopen a completed task by ID.","inputSchema":{"type":"object","properties":{"id":{"type":"integer"}},"required":["id"]}},
-  {"name":"todo_delete","description":"Permanently delete a task by ID (requires full-access token; blocked for read-only or restricted agent tokens).","inputSchema":{"type":"object","properties":{"id":{"type":"integer"}},"required":["id"]}},
+  {"name":"todo_delete","description":"Permanently delete a task by ID (requires full-access token; blocked for read-only or agent tokens).","inputSchema":{"type":"object","properties":{"id":{"type":"integer"}},"required":["id"]}},
   {"name":"todo_comment","description":"Add a comment/note to a task by ID.","inputSchema":{"type":"object","properties":{"id":{"type":"integer"},"content":{"type":"string"}},"required":["id","content"]}},
   {"name":"todo_projects","description":"List all projects with open task counts, or create a new project when create_name is provided.","inputSchema":{"type":"object","properties":{"create_name":{"type":"string"},"color":{"type":"string","default":"blue"}}}},
+  {"name":"todo_sections","description":"List project sections (optionally filtered by project_id), or create a new section when project_id and create_name are provided.","inputSchema":{"type":"object","properties":{"project_id":{"type":"integer"},"create_name":{"type":"string"}}}},
   {"name":"todo_labels","description":"List all labels, or create a new label when create_name is provided.","inputSchema":{"type":"object","properties":{"create_name":{"type":"string"},"color":{"type":"string","default":"charcoal"}}}}
 ]}"##
+}
+
+priv fn mcp_resources_list_json() -> str {
+    r##"{"resources":[
+  {"uri":"bloodist://today","name":"Today & Overdue Tasks","description":"Open tasks due today or overdue.","mimeType":"application/json"},
+  {"uri":"bloodist://inbox","name":"Inbox Tasks","description":"Open tasks in Inbox awaiting triage.","mimeType":"application/json"},
+  {"uri":"bloodist://briefing","name":"Daily Briefing","description":"Structured daily briefing with counts, completion streak stats, overdue, today, 7-day upcoming, inbox triage, and recent activity.","mimeType":"application/json"},
+  {"uri":"bloodist://activity","name":"Activity Log","description":"Most recent 30 audited mutations with actor attribution and sync_rev.","mimeType":"application/json"}
+]}"##
+}
+
+priv fn mcp_prompts_list_json() -> str {
+    r##"{"prompts":[
+  {"name":"daily_review","description":"Generate a focused daily execution plan from overdue, today, and high-priority tasks.","arguments":[]},
+  {"name":"triage_inbox","description":"Review untriaged Inbox tasks and recommend projects, priorities, and due dates.","arguments":[]},
+  {"name":"plan_week","description":"Balance the next 7 days and unscheduled tasks into a realistic weekly schedule.","arguments":[]}
+]}"##
+}
+
+@derive(std.Json)
+priv struct McpResourceContent {
+    priv uri: str
+    @std.Json(rename: "mimeType")
+    priv mime_type: str
+    priv text: str
+}
+
+@derive(std.Json)
+priv struct McpReadResourceResult {
+    priv contents: Vec<McpResourceContent>
+}
+
+@derive(std.Json)
+priv struct McpPromptMessage {
+    priv role: str
+    priv content: McpTextContent
+}
+
+@derive(std.Json)
+priv struct McpPromptResult {
+    priv description: str
+    priv messages: Vec<McpPromptMessage>
 }
 
 priv fn mcp_require_write(scope: AuthScope) -> Option<str> {
@@ -161,7 +230,8 @@ priv fn dispatch_mcp_tool(
     name: str,
     args_bytes: [u8],
     scope: AuthScope,
-) -> http.Response needs { TodoStore, http.SseHub, std.sys.Clock } {
+    actor: str,
+) -> http.Response needs { TodoStore, http.SseHub, http.Client, std.sys.Clock } {
     match name {
         "todo_list" => {
             let args = std.json.decode_bytes<McpTaskListArgs>(args_bytes) catch {
@@ -177,6 +247,57 @@ priv fn dispatch_mcp_tool(
                     tasks: move tasks,
                 }
                 tool_ok(id_raw, std.json.encode<McpListResult>(out))
+            } catch {
+                e => tool_err(id_raw, "$e")
+            }
+        }
+        "todo_filter" => {
+            let args = std.json.decode_bytes<McpFilterArgs>(args_bytes) catch {
+                e => return tool_err(id_raw, "invalid arguments: $e")
+            }
+            try {
+                let tasks = TodoStore.filter_tasks(args.q)?
+                let count = tasks.len().to_i64()
+                let out = McpListResult {
+                    today: today_iso(),
+                    view: "filter:${args.q}",
+                    count,
+                    tasks: move tasks,
+                }
+                tool_ok(id_raw, std.json.encode<McpListResult>(out))
+            } catch {
+                e => tool_err(id_raw, "$e")
+            }
+        }
+        "todo_briefing" => {
+            try {
+                let b = TodoStore.briefing()?
+                tool_ok(id_raw, std.json.encode<BriefingSummary>(b))
+            } catch {
+                e => tool_err(id_raw, "$e")
+            }
+        }
+        "todo_activity" => {
+            let args = std.json.decode_bytes<McpActivityArgs>(args_bytes) catch {
+                e => return tool_err(id_raw, "invalid arguments: $e")
+            }
+            try {
+                let act = TodoStore.list_activity(args.limit)?
+                tool_ok(id_raw, std.json.encode<Vec<ActivityEntry>>(act))
+            } catch {
+                e => tool_err(id_raw, "$e")
+            }
+        }
+        "todo_undo" => {
+            if mcp_require_write(scope) is .Some(msg) {
+                return tool_err(id_raw, msg)
+            }
+            try {
+                let res = TodoStore.undo_last(actor)?
+                broadcast_sync("undo", res.entity_id)
+                let body = std.json.encode<UndoResult>(res)
+                fire_webhooks("undo", res.entity_id, body)
+                tool_ok(id_raw, body)
             } catch {
                 e => tool_err(id_raw, "$e")
             }
@@ -205,9 +326,12 @@ priv fn dispatch_mcp_tool(
                 content: args.content,
                 description: args.description,
                 project_id: args.project_id,
+                section_id: args.section_id,
                 parent_id: args.parent_id,
                 priority: args.priority,
                 due_date: args.due_date,
+                due_time: args.due_time,
+                duration_mins: args.duration_mins,
                 due_string: args.due_string,
                 is_recurring: args.is_recurring,
                 deadline: args.deadline,
@@ -216,8 +340,11 @@ priv fn dispatch_mcp_tool(
             }
             try {
                 let t = TodoStore.create_task(input)?
+                if actor != "user" { TodoStore.tag_latest_activity(actor)? }
                 broadcast_sync("task_created", t.id)
-                tool_ok(id_raw, std.json.encode<TaskView>(t))
+                let body = std.json.encode<TaskView>(t)
+                fire_webhooks("task_created", t.id, body)
+                tool_ok(id_raw, body)
             } catch {
                 e => tool_err(id_raw, "$e")
             }
@@ -233,8 +360,11 @@ priv fn dispatch_mcp_tool(
                 content: args.content,
                 description: args.description,
                 project_id: args.project_id,
+                section_id: args.section_id,
                 priority: args.priority,
                 due_date: args.due_date,
+                due_time: args.due_time,
+                duration_mins: args.duration_mins,
                 due_string: args.due_string,
                 is_recurring: args.is_recurring,
                 deadline: args.deadline,
@@ -242,8 +372,11 @@ priv fn dispatch_mcp_tool(
             }
             try {
                 let t = TodoStore.update_task(args.id, input)?
+                if actor != "user" { TodoStore.tag_latest_activity(actor)? }
                 broadcast_sync("task_updated", t.id)
-                tool_ok(id_raw, std.json.encode<TaskView>(t))
+                let body = std.json.encode<TaskView>(t)
+                fire_webhooks("task_updated", t.id, body)
+                tool_ok(id_raw, body)
             } catch {
                 e => tool_err(id_raw, "$e")
             }
@@ -257,8 +390,11 @@ priv fn dispatch_mcp_tool(
             }
             try {
                 let t = TodoStore.complete_task(args.id)?
+                if actor != "user" { TodoStore.tag_latest_activity(actor)? }
                 broadcast_sync("task_completed", t.id)
-                tool_ok(id_raw, std.json.encode<TaskView>(t))
+                let body = std.json.encode<TaskView>(t)
+                fire_webhooks("task_completed", t.id, body)
+                tool_ok(id_raw, body)
             } catch {
                 e => tool_err(id_raw, "$e")
             }
@@ -272,8 +408,11 @@ priv fn dispatch_mcp_tool(
             }
             try {
                 let t = TodoStore.reopen_task(args.id)?
+                if actor != "user" { TodoStore.tag_latest_activity(actor)? }
                 broadcast_sync("task_reopened", t.id)
-                tool_ok(id_raw, std.json.encode<TaskView>(t))
+                let body = std.json.encode<TaskView>(t)
+                fire_webhooks("task_reopened", t.id, body)
+                tool_ok(id_raw, body)
             } catch {
                 e => tool_err(id_raw, "$e")
             }
@@ -287,8 +426,11 @@ priv fn dispatch_mcp_tool(
             }
             try {
                 TodoStore.delete_task(args.id)?
+                if actor != "user" { TodoStore.tag_latest_activity(actor)? }
                 broadcast_sync("task_deleted", args.id)
-                tool_ok(id_raw, "{\"deleted\":true,\"id\":${args.id}}")
+                let body = "{\"deleted\":true,\"id\":${args.id}}"
+                fire_webhooks("task_deleted", args.id, body)
+                tool_ok(id_raw, body)
             } catch {
                 e => tool_err(id_raw, "$e")
             }
@@ -318,6 +460,7 @@ priv fn dispatch_mcp_tool(
                 }
                 try {
                     let p = TodoStore.create_project(CreateProjectInput { name: args.create_name, color: args.color })?
+                    if actor != "user" { TodoStore.tag_latest_activity(actor)? }
                     broadcast_sync("project_created", p.id)
                     return tool_ok(id_raw, std.json.encode<ProjectView>(p))
                 } catch {
@@ -327,6 +470,33 @@ priv fn dispatch_mcp_tool(
             try {
                 let projs = TodoStore.list_projects()?
                 tool_ok(id_raw, std.json.encode<Vec<ProjectView>>(projs))
+            } catch {
+                e => tool_err(id_raw, "$e")
+            }
+        }
+        "todo_sections" => {
+            let args = std.json.decode_bytes<McpSectionArgs>(args_bytes) catch {
+                e => return tool_err(id_raw, "invalid arguments: $e")
+            }
+            if !args.create_name.trim().is_empty() {
+                if mcp_require_write(scope) is .Some(msg) {
+                    return tool_err(id_raw, msg)
+                }
+                let .Some(pid) = args.project_id else {
+                    return tool_err(id_raw, "project_id is required when creating a section")
+                }
+                try {
+                    let s = TodoStore.create_section(CreateSectionInput { project_id: pid, name: args.create_name })?
+                    if actor != "user" { TodoStore.tag_latest_activity(actor)? }
+                    broadcast_sync("section_created", s.id)
+                    return tool_ok(id_raw, std.json.encode<Section>(s))
+                } catch {
+                    e => return tool_err(id_raw, "$e")
+                }
+            }
+            try {
+                let secs = TodoStore.list_sections(args.project_id)?
+                tool_ok(id_raw, std.json.encode<Vec<Section>>(secs))
             } catch {
                 e => tool_err(id_raw, "$e")
             }
@@ -341,6 +511,7 @@ priv fn dispatch_mcp_tool(
                 }
                 try {
                     let l = TodoStore.create_label(CreateLabelInput { name: args.create_name, color: args.color })?
+                    if actor != "user" { TodoStore.tag_latest_activity(actor)? }
                     broadcast_sync("label_created", l.id)
                     return tool_ok(id_raw, std.json.encode<Label>(l))
                 } catch {
@@ -358,7 +529,78 @@ priv fn dispatch_mcp_tool(
     }
 }
 
-pub fn handle_mcp_request(req: http.Request, scope: AuthScope) -> http.Response needs { TodoStore, http.SseHub, std.sys.Clock } {
+priv fn handle_mcp_resource_read(id_raw: str, uri: str) -> http.Response needs { TodoStore } {
+    let text_res: str = try {
+        match uri {
+            "bloodist://today" => std.json.encode<Vec<TaskView>>(TodoStore.list_tasks("today", .None, "", "")?)
+            "bloodist://inbox" => std.json.encode<Vec<TaskView>>(TodoStore.list_tasks("inbox", .None, "", "")?)
+            "bloodist://briefing" => std.json.encode<BriefingSummary>(TodoStore.briefing()?)
+            "bloodist://activity" => std.json.encode<Vec<ActivityEntry>>(TodoStore.list_activity(30)?)
+            _ => return rpc_error(id_raw, -32602, "unknown resource uri: $uri")
+        }
+    } catch {
+        e => return rpc_error(id_raw, -32603, "$e")
+    }
+    let out = McpReadResourceResult {
+        contents: [McpResourceContent { uri: uri.clone(), mime_type: "application/json", text: move text_res }],
+    }
+    rpc_ok(id_raw, std.json.encode<McpReadResourceResult>(out))
+}
+
+priv fn handle_mcp_prompt_get(id_raw: str, name: str) -> http.Response needs { TodoStore } {
+    let (desc, prompt_text) = match name {
+        "daily_review" => {
+            let b_json = try {
+                std.json.encode<BriefingSummary>(TodoStore.briefing()?)
+            } catch {
+                e => return rpc_error(id_raw, -32603, "$e")
+            }
+            (
+                "Daily execution review and time-blocking plan",
+                "Review the user's Bloodist daily briefing below. Highlight P1/P2 and overdue items first, propose a realistic time-blocked plan for today, and ask before rescheduling or modifying tasks.\n\nBriefing JSON:\n$b_json",
+            )
+        }
+        "triage_inbox" => {
+            let inbox_json = try {
+                std.json.encode<Vec<TaskView>>(TodoStore.list_tasks("inbox", .None, "", "")?)
+            } catch {
+                e => return rpc_error(id_raw, -32603, "$e")
+            }
+            (
+                "Triage untriaged Inbox tasks",
+                "Review these Bloodist Inbox tasks and suggest a project, priority (p1-p4), due date/time, and any subtasks for each. Wait for user confirmation before applying updates.\n\nInbox JSON:\n$inbox_json",
+            )
+        }
+        "plan_week" => {
+            let week_json = try {
+                std.json.encode<Vec<TaskView>>(TodoStore.filter_tasks("7 days | overdue")?)
+            } catch {
+                e => return rpc_error(id_raw, -32603, "$e")
+            }
+            (
+                "Plan and balance the upcoming 7 days",
+                "Review all overdue and next-7-day tasks below. Identify overloaded days, suggest balanced rescheduling, and highlight key deadlines.\n\nWeek JSON:\n$week_json",
+            )
+        }
+        _ => return rpc_error(id_raw, -32602, "unknown prompt: $name")
+    }
+    let out = McpPromptResult {
+        description: desc,
+        messages: [
+            McpPromptMessage {
+                role: "user",
+                content: McpTextContent { kind: "text", text: prompt_text },
+            },
+        ],
+    }
+    rpc_ok(id_raw, std.json.encode<McpPromptResult>(out))
+}
+
+pub fn handle_mcp_request(
+    req: http.Request,
+    scope: AuthScope,
+    actor: str,
+) -> http.Response needs { TodoStore, http.SseHub, http.Client, std.sys.Clock } {
     let cur = std.json.Cursor.new(req.body_bytes())
     let method = cur.str_or("method", "") catch {
         std.json.Bad { .. } => return rpc_error("null", -32700, "invalid JSON-RPC payload")
@@ -384,10 +626,36 @@ pub fn handle_mcp_request(req: http.Request, scope: AuthScope) -> http.Response 
     match method {
         "initialize" => rpc_ok(
             id_raw,
-            "{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"bloodist\",\"version\":\"0.3.0\"}}",
+            "{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{\"tools\":{},\"resources\":{},\"prompts\":{}},\"serverInfo\":{\"name\":\"bloodist\",\"version\":\"0.4.0\"}}",
         )
         "ping" => rpc_ok(id_raw, "{}")
         "tools/list" => rpc_ok(id_raw, mcp_tools_catalog_json())
+        "resources/list" => rpc_ok(id_raw, mcp_resources_list_json())
+        "resources/read" => {
+            let params_cur = match (cur.opt_field("params") catch {
+                std.json.Bad { .. } => .None
+            }) {
+                .Some(pc) => pc
+                .None => return rpc_error(id_raw, -32602, "missing params")
+            }
+            let uri = params_cur.str_or("uri", "") catch {
+                std.json.Bad { .. } => return rpc_error(id_raw, -32602, "missing resource uri")
+            }
+            handle_mcp_resource_read(id_raw, uri)
+        }
+        "prompts/list" => rpc_ok(id_raw, mcp_prompts_list_json())
+        "prompts/get" => {
+            let params_cur = match (cur.opt_field("params") catch {
+                std.json.Bad { .. } => .None
+            }) {
+                .Some(pc) => pc
+                .None => return rpc_error(id_raw, -32602, "missing params")
+            }
+            let pname = params_cur.str_or("name", "") catch {
+                std.json.Bad { .. } => return rpc_error(id_raw, -32602, "missing prompt name")
+            }
+            handle_mcp_prompt_get(id_raw, pname)
+        }
         "tools/call" => {
             let params_cur = match (cur.opt_field("params") catch {
                 std.json.Bad { .. } => .None
@@ -410,9 +678,9 @@ pub fn handle_mcp_request(req: http.Request, scope: AuthScope) -> http.Response 
                     let raw_args = ac.raw() catch {
                         std.json.Bad { .. } => empty_obj.view_of()
                     }
-                    dispatch_mcp_tool(id_raw, tool_name, raw_args, scope)
+                    dispatch_mcp_tool(id_raw, tool_name, raw_args, scope, actor)
                 }
-                .None => dispatch_mcp_tool(id_raw, tool_name, empty_obj.view_of(), scope)
+                .None => dispatch_mcp_tool(id_raw, tool_name, empty_obj.view_of(), scope, actor)
             }
         }
         _ => rpc_error(id_raw, -32601, "method not found: $method")

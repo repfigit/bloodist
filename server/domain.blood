@@ -176,6 +176,68 @@ pub struct CalendarTokenInfo {
     pub url: str
 }
 
+@derive(std.Json, Eq, Show)
+pub struct BriefingSummary {
+    pub today: str
+    pub counts: ViewCounts
+    pub stats: StatsSummary
+    pub overdue: Vec<TaskView>
+    pub due_today: Vec<TaskView>
+    pub upcoming_7d: Vec<TaskView>
+    pub inbox_triage: Vec<TaskView>
+    pub recent_activity: Vec<ActivityEntry>
+}
+
+@derive(std.Json, sql.Row, Eq, Show)
+pub struct WebhookRow {
+    pub id: i64
+    pub url: str
+    pub secret: str
+    pub events: str
+    pub enabled: i64
+    pub last_status: i64
+    pub last_error: str
+    pub last_fired_at: i64
+    pub created_at: i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct WebhookView {
+    pub id: i64
+    pub url: str
+    pub secret_preview: str
+    pub secret: str
+    pub events: str
+    pub enabled: bool
+    pub last_status: i64
+    pub last_error: str
+    pub last_fired_at: i64
+    pub created_at: i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CreateWebhookInput {
+    pub url: str
+    pub secret: str = ""
+    pub events: str = "*"
+}
+
+@derive(std.Json, Eq, Show)
+pub struct UpdateWebhookInput {
+    pub url: Option<str> = .None
+    pub events: Option<str> = .None
+    pub enabled: Option<bool> = .None
+}
+
+@derive(std.Json, Eq, Show)
+pub struct WebhookTestResult {
+    pub id: i64
+    pub ok: bool
+    pub status: i64
+    pub error: str
+    pub signature: str
+}
+
 @derive(std.Json, sql.Row, Eq, Show)
 pub struct TaskRow {
     pub id: i64

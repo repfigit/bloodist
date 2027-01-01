@@ -41,6 +41,7 @@ test "full todo api lifecycle, recurrence, import, and sse broadcast" {
         std.sys.MemFs,
         sql.sqlite.Memory,
         http.SseHub.Memory(http.SseHubConfig {}),
+        http.Client.Stub(http.ClientStubConfig.empty()),
         ApiAuth.Open,
         TodoStore.Sqlite,
         TodoExchange("", "", "", "", "", ""),
@@ -153,6 +154,7 @@ test "mcp endpoint and scoped agent tokens enforce permissions" {
         std.sys.MemFs,
         sql.sqlite.Memory,
         http.SseHub.Memory(http.SseHubConfig {}),
+        http.Client.Stub(http.ClientStubConfig.empty()),
         ApiAuth.Tokens("full-secret", "agent-secret", "ro-secret"),
         TodoStore.Sqlite,
         TodoExchange("", "", "", "", "", ""),
@@ -249,6 +251,7 @@ test "delta sync tracks monotonic sync_rev, since_rev filtering, and tombstones"
         std.sys.MemFs,
         sql.sqlite.Memory,
         http.SseHub.Memory(http.SseHubConfig {}),
+        http.Client.Stub(http.ClientStubConfig.empty()),
         ApiAuth.Open,
         TodoStore.Sqlite,
         TodoExchange("", "", "", "", "", ""),
@@ -290,6 +293,7 @@ test "activity log and undo reverse create, update, recurring complete, and dele
         std.sys.MemFs,
         sql.sqlite.Memory,
         http.SseHub.Memory(http.SseHubConfig {}),
+        http.Client.Stub(http.ClientStubConfig.empty()),
         ApiAuth.Open,
         TodoStore.Sqlite,
         TodoExchange("", "", "", "", "", ""),
@@ -344,6 +348,7 @@ test "stats track completions and export emits json and markdown" {
         std.sys.MemFs,
         sql.sqlite.Memory,
         http.SseHub.Memory(http.SseHubConfig {}),
+        http.Client.Stub(http.ClientStubConfig.empty()),
         ApiAuth.Open,
         TodoStore.Sqlite,
         TodoExchange("", "", "", "", "", ""),
@@ -381,6 +386,7 @@ test "auth hardening reports auth_required and protects sync, undo, export, and 
         std.sys.MemFs,
         sql.sqlite.Memory,
         http.SseHub.Memory(http.SseHubConfig {}),
+        http.Client.Stub(http.ClientStubConfig.empty()),
         ApiAuth.Tokens("full-secret", "agent-secret", "ro-secret"),
         TodoStore.Sqlite,
         TodoExchange("", "", "", "", "", ""),
@@ -439,6 +445,7 @@ test "saved filters, boolean DSL queries, and project sections work end-to-end" 
         std.sys.MemFs,
         sql.sqlite.Memory,
         http.SseHub.Memory(http.SseHubConfig {}),
+        http.Client.Stub(http.ClientStubConfig.empty()),
         ApiAuth.Open,
         TodoStore.Sqlite,
         TodoExchange("", "", "", "", "", ""),
@@ -492,6 +499,7 @@ test "revocable calendar .ics feed authenticates by secret token and renders all
         std.sys.MemFs,
         sql.sqlite.Memory,
         http.SseHub.Memory(http.SseHubConfig {}),
+        http.Client.Stub(http.ClientStubConfig.empty()),
         ApiAuth.Tokens("full-secret", "agent-secret", "ro-secret"),
         TodoStore.Sqlite,
         TodoExchange("", "", "", "", "", ""),
@@ -536,5 +544,152 @@ test "revocable calendar .ics feed authenticates by secret token and renders all
         assert rot.token != tok_info.token
         assert server.get(tok_info.url).status == 404u16
         assert server.get(rot.url).status == 200u16
+    }
+}
+
+test "mcp resources, prompts, daily briefing, and new agent tools work end-to-end" {
+    provide {
+        std.sys.Clock.Fixed,
+        std.sys.Random.Fixed,
+        std.sys.MemFs,
+        sql.sqlite.Memory,
+        http.SseHub.Memory(http.SseHubConfig {}),
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        ApiAuth.Tokens("full-secret", "agent-secret", "ro-secret"),
+        TodoStore.Sqlite,
+        TodoExchange("", "", "", "", "", ""),
+    } {
+        TodoStore.init()?
+        let server = http.TestServer.new()?
+
+        // Agent adds task with custom actor header
+        let add_res = server.call(
+            http.TestReq.post("/mcp")
+                .bearer("agent-secret")
+                .header("X-Bloodist-Actor", "hermes-bot")
+                .body_json("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"todo_add\",\"arguments\":{\"content\":\"Prepare briefing today at 10:00 p1\"}}}"),
+        )
+        assert add_res.status == 200u16
+        assert add_res.body_text()?.contains("\"isError\":false")
+
+        // MCP resources/list & resources/read (bloodist://briefing + bloodist://activity)
+        let rlist = server.call(
+            http.TestReq.post("/mcp")
+                .bearer("ro-secret")
+                .body_json("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"resources/list\"}"),
+        )
+        assert rlist.status == 200u16 && rlist.body_text()?.contains("bloodist://briefing")
+
+        let rbrief = server.call(
+            http.TestReq.post("/mcp")
+                .bearer("ro-secret")
+                .body_json("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"resources/read\",\"params\":{\"uri\":\"bloodist://briefing\"}}"),
+        )
+        assert rbrief.status == 200u16 && rbrief.body_text()?.contains("Prepare briefing")
+
+        let ract = server.call(
+            http.TestReq.post("/mcp")
+                .bearer("ro-secret")
+                .body_json("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"resources/read\",\"params\":{\"uri\":\"bloodist://activity\"}}"),
+        )
+        assert ract.status == 200u16 && ract.body_text()?.contains("hermes-bot")
+
+        // MCP prompts/list & prompts/get
+        let plist = server.call(
+            http.TestReq.post("/mcp")
+                .bearer("ro-secret")
+                .body_json("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"prompts/list\"}"),
+        )
+        assert plist.status == 200u16 && plist.body_text()?.contains("daily_review")
+
+        let pget = server.call(
+            http.TestReq.post("/mcp")
+                .bearer("ro-secret")
+                .body_json("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"prompts/get\",\"params\":{\"name\":\"daily_review\"}}"),
+        )
+        assert pget.status == 200u16 && pget.body_text()?.contains("Prepare briefing")
+
+        // MCP todo_filter & todo_briefing & todo_undo
+        let flt = server.call(
+            http.TestReq.post("/mcp")
+                .bearer("ro-secret")
+                .body_json("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"todo_filter\",\"arguments\":{\"q\":\"p1 & has time\"}}}"),
+        )
+        assert flt.status == 200u16 && flt.body_text()?.contains("Prepare briefing")
+
+        let undo_res = server.call(
+            http.TestReq.post("/mcp")
+                .bearer("agent-secret")
+                .body_json("{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"todo_undo\",\"arguments\":{}}}"),
+        )
+        assert undo_res.status == 200u16 && undo_res.body_text()?.contains("task_created")
+
+        // REST GET /api/briefing
+        let br = server.call(http.TestReq.get("/api/briefing").bearer("ro-secret")).json<BriefingSummary>()?
+        assert br.counts.total_open == 0
+    }
+}
+
+test "webhooks enforce url policy, full-only scope, hmac-sha256 signing, and stub delivery" {
+    // URL policy unit checks
+    let _ = validate_webhook_url("https://hooks.example.com/bloodist")?
+    let _ = validate_webhook_url("http://127.0.0.1:9000/hook")?
+    let _ = validate_webhook_url("http://box.tail123.ts.net:8080/hook")?
+    let _ = validate_webhook_url("http://100.64.1.2:8080/hook")?
+    let bad_http: bool = try {
+        let _ = validate_webhook_url("http://public.example.com/hook")?
+        false
+    } catch {
+        AppError.InvalidInput { .. } => true
+        AppError.NotFound { .. } | AppError.Unauthorized | AppError.Storage { .. } => false
+    }
+    assert bad_http
+
+    // HMAC-SHA256 signature determinism & sensitivity
+    let s1 = sign_webhook_payload("whsec_test", 1700000000000, "{\"ok\":true}")
+    let s2 = sign_webhook_payload("whsec_test", 1700000000000, "{\"ok\":true}")
+    let s3 = sign_webhook_payload("whsec_other", 1700000000000, "{\"ok\":true}")
+    assert s1.starts_with("sha256=") && s1.len() == 71u64
+    assert s1 == s2 && s1 != s3
+
+    provide {
+        std.sys.Clock.Fixed,
+        std.sys.Random.Fixed,
+        std.sys.MemFs,
+        sql.sqlite.Memory,
+        http.SseHub.Memory(http.SseHubConfig {}),
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        ApiAuth.Tokens("full-secret", "agent-secret", "ro-secret"),
+        TodoStore.Sqlite,
+        TodoExchange("", "", "", "", "", ""),
+    } {
+        TodoStore.init()?
+        let server = http.TestServer.new()?
+        http.ClientStubCtrl.on_post("/hook", 200u16, "{\"received\":true}")
+
+        // Agent token blocked from managing webhooks (403)
+        let ag_block = server.call(http.TestReq.get("/api/webhooks").bearer("agent-secret"))
+        assert ag_block.status == 403u16
+
+        // Full token creates webhook, tests it, and triggers it on task create
+        let created = server.call(
+            http.TestReq.post("/api/webhooks")
+                .bearer("full-secret")
+                .body_json("{\"url\":\"http://127.0.0.1:9999/hook\",\"events\":\"task_created\"}"),
+        ).json<WebhookView>()?
+        assert !created.secret.is_empty() && created.enabled
+
+        let ping = server.call(
+            http.TestReq.post("/api/webhooks/${created.id}/test").bearer("full-secret"),
+        ).json<WebhookTestResult>()?
+        assert ping.ok && ping.status == 200 && ping.signature.starts_with("sha256=")
+
+        let _ = server.call(
+            http.TestReq.post("/api/tasks")
+                .bearer("full-secret")
+                .body_json("{\"content\":\"Trigger webhook\"}"),
+        )
+        let list = server.call(http.TestReq.get("/api/webhooks").bearer("full-secret")).json<Vec<WebhookView>>()?
+        assert list.len() == 1u64 && list[0].secret.is_empty() && list[0].last_status == 200
     }
 }

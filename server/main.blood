@@ -91,6 +91,9 @@ pub fn main() -> u8 {
             provide {
                 sql.sqlite.Open(db_path, .{}),
                 http.SseHub.Memory(http.SseHubConfig {}),
+                http.DnsLookup,
+                tls.Unaudited,
+                http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
                 http.Ticker.None,
                 http.WorkerLane.None,
                 http.PipeLane.None,

@@ -74,6 +74,14 @@ pub service TodoStore {
     fn calendar_token() -> CalendarTokenInfo fails { AppError }
     fn rotate_calendar_token() -> CalendarTokenInfo fails { AppError }
     fn calendar_ics_for_token(token: str) -> str fails { AppError }
+    fn briefing() -> BriefingSummary fails { AppError }
+    fn list_webhooks() -> Vec<WebhookView> fails { AppError }
+    fn list_webhooks_internal() -> Vec<WebhookRow> fails { AppError }
+    fn get_webhook_internal(id: i64) -> WebhookRow fails { AppError }
+    fn create_webhook(input: CreateWebhookInput) -> WebhookView fails { AppError }
+    fn update_webhook(id: i64, input: UpdateWebhookInput) -> WebhookView fails { AppError }
+    fn delete_webhook(id: i64) fails { AppError }
+    fn record_webhook_delivery(id: i64, status: i64, err: str, ts_ms: i64) fails { AppError }
 }
 
 priv fn storage_err(e: sql.Error) -> AppError {
@@ -500,6 +508,89 @@ priv fn build_snapshot(since_rev: i64) -> SyncSnapshot needs { sql.Db, std.sys.C
     }
 }
 
+priv fn load_activity_rows(limit: i64) -> Vec<ActivityEntry> needs { sql.Db } fails { AppError } {
+    let lim = if limit <= 0 { 50 } else if limit > 200 { 200 } else { limit }
+    try {
+        sql.query_as<ActivityEntry>(
+            "SELECT id, rev, actor, entity, entity_id, action, summary, before_json, after_json, undone, created_at FROM activity_log ORDER BY id DESC LIMIT ?",
+            [sql.int(lim)],
+        )?
+    } catch {
+        e => fail storage_err(e)
+    }
+}
+
+priv fn compute_stats_summary() -> StatsSummary needs { sql.Db, std.sys.Clock } fails { AppError } {
+    let all = try {
+        sql.query_as<CompletionEntry>(
+            "SELECT id, task_id, content, due_date, completed_at FROM task_completions ORDER BY completed_at DESC, id DESC",
+            [],
+        )?
+    } catch {
+        e => fail storage_err(e)
+    }
+    let today = today_date()
+    let today_s = std.time.format_date(today)
+    let cutoff_7d = now_ms() - 7 * 86_400_000
+    let total_completed: i64 = all.len().to_i64()
+    let completed_today: i64 = 0
+    let completed_7d: i64 = 0
+    let day_set: Set<str> = Set.new()
+    let recent: Vec<CompletionEntry> = []
+    for c in all {
+        let d = date_iso_from_ms(c.completed_at)
+        day_set.insert(d.clone())
+        if d == today_s {
+            completed_today += 1
+        }
+        if c.completed_at >= cutoff_7d {
+            completed_7d += 1
+        }
+        if recent.len() < 20u64 {
+            recent.push(c.clone())
+        }
+    }
+    let streak: i64 = 0
+    let cursor = if day_set.contains(today_s) {
+        today
+    } else {
+        std.time.add_days(today, -1)
+    }
+    let days_checked: i64 = 0
+    while days_checked < 3650 {
+        let ds = std.time.format_date(cursor)
+        if day_set.contains(ds) {
+            streak += 1
+            cursor = std.time.add_days(cursor, -1)
+            days_checked += 1
+        } else {
+            break
+        }
+    }
+    StatsSummary {
+        total_completed,
+        completed_today,
+        completed_7d,
+        current_streak_days: streak,
+        recent_completions: move recent,
+    }
+}
+
+priv fn load_webhook_row(id: i64) -> WebhookRow needs { sql.Db } fails { AppError } {
+    let rows = try {
+        sql.query_as<WebhookRow>(
+            "SELECT id, url, secret, events, enabled, last_status, last_error, last_fired_at, created_at FROM webhooks WHERE id = ?",
+            [sql.int(id)],
+        )?
+    } catch {
+        e => fail storage_err(e)
+    }
+    if rows.is_empty() {
+        fail .NotFound { entity: "webhook", id }
+    }
+    rows[0].clone()
+}
+
 pub layer TodoStore.Sqlite: TodoStore needs { sql.Db, std.sys.Clock, std.sys.Random } {
     fn init() fails { AppError } {
         let ddl = r#"
@@ -613,6 +704,18 @@ CREATE TABLE IF NOT EXISTS filters (
 CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,
     val TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS webhooks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    url TEXT NOT NULL,
+    secret TEXT NOT NULL,
+    events TEXT NOT NULL DEFAULT '*',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    last_status INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT NOT NULL DEFAULT '',
+    last_fired_at INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL
 );
 
 INSERT OR IGNORE INTO sync_meta(key, val) VALUES('sync_rev', 0);
@@ -1799,15 +1902,7 @@ CREATE INDEX IF NOT EXISTS idx_completions_at ON task_completions(completed_at);
     }
 
     fn list_activity(limit: i64) -> Vec<ActivityEntry> fails { AppError } {
-        let lim = if limit <= 0 { 50 } else if limit > 200 { 200 } else { limit }
-        try {
-            sql.query_as<ActivityEntry>(
-                "SELECT id, rev, actor, entity, entity_id, action, summary, before_json, after_json, undone, created_at FROM activity_log ORDER BY id DESC LIMIT ?",
-                [sql.int(lim)],
-            )?
-        } catch {
-            e => fail storage_err(e)
-        }
+        load_activity_rows(limit)?
     }
 
     fn tag_latest_activity(actor: str) fails { AppError } {
@@ -2023,59 +2118,7 @@ CREATE INDEX IF NOT EXISTS idx_completions_at ON task_completions(completed_at);
     }
 
     fn stats() -> StatsSummary fails { AppError } {
-        let all = try {
-            sql.query_as<CompletionEntry>(
-                "SELECT id, task_id, content, due_date, completed_at FROM task_completions ORDER BY completed_at DESC, id DESC",
-                [],
-            )?
-        } catch {
-            e => fail storage_err(e)
-        }
-        let today = today_date()
-        let today_s = std.time.format_date(today)
-        let cutoff_7d = now_ms() - 7 * 86_400_000
-        let total_completed: i64 = all.len().to_i64()
-        let completed_today: i64 = 0
-        let completed_7d: i64 = 0
-        let day_set: Set<str> = Set.new()
-        let recent: Vec<CompletionEntry> = []
-        for c in all {
-            let d = date_iso_from_ms(c.completed_at)
-            day_set.insert(d.clone())
-            if d == today_s {
-                completed_today += 1
-            }
-            if c.completed_at >= cutoff_7d {
-                completed_7d += 1
-            }
-            if recent.len() < 20u64 {
-                recent.push(c.clone())
-            }
-        }
-        let streak: i64 = 0
-        let cursor = if day_set.contains(today_s) {
-            today
-        } else {
-            std.time.add_days(today, -1)
-        }
-        let days_checked: i64 = 0
-        while days_checked < 3650 {
-            let ds = std.time.format_date(cursor)
-            if day_set.contains(ds) {
-                streak += 1
-                cursor = std.time.add_days(cursor, -1)
-                days_checked += 1
-            } else {
-                break
-            }
-        }
-        StatsSummary {
-            total_completed,
-            completed_today,
-            completed_7d,
-            current_streak_days: streak,
-            recent_completions: move recent,
-        }
+        compute_stats_summary()?
     }
 
     fn export_json() -> ExportPayload fails { AppError } {
@@ -2335,5 +2378,184 @@ CREATE INDEX IF NOT EXISTS idx_completions_at ON task_completions(completed_at);
         let d_compact = std.time.format_date(dt.date).replace("-", "")
         let dtstamp = "${d_compact}T000000Z"
         render_calendar_ics(tasks.view_of(), projects.view_of(), dtstamp)
+    }
+
+    fn briefing() -> BriefingSummary fails { AppError } {
+        let inbox_id = ensure_inbox()?
+        let today = today_date()
+        let today_s = std.time.format_date(today)
+        let week_end = std.time.format_date(std.time.add_days(today, 7))
+        let all = load_all_task_views()?
+        let counts = compute_counts(all.view_of(), inbox_id, today_s)
+        let overdue: Vec<TaskView> = []
+        let due_today: Vec<TaskView> = []
+        let upcoming_7d: Vec<TaskView> = []
+        let inbox_triage: Vec<TaskView> = []
+        for t in all {
+            if t.completed || t.parent_id != 0 {
+                continue
+            }
+            if !t.due_date.is_empty() {
+                if t.due_date < today_s {
+                    overdue.push(t.clone())
+                } else if t.due_date == today_s {
+                    due_today.push(t.clone())
+                } else if t.due_date <= week_end {
+                    upcoming_7d.push(t.clone())
+                }
+            } else if t.project_id == inbox_id {
+                inbox_triage.push(t.clone())
+            }
+        }
+        let st = compute_stats_summary()?
+        let act = load_activity_rows(10)?
+        BriefingSummary {
+            today: today_s,
+            counts,
+            stats: move st,
+            overdue: move overdue,
+            due_today: move due_today,
+            upcoming_7d: move upcoming_7d,
+            inbox_triage: move inbox_triage,
+            recent_activity: move act,
+        }
+    }
+
+    fn list_webhooks() -> Vec<WebhookView> fails { AppError } {
+        let rows = try {
+            sql.query_as<WebhookRow>(
+                "SELECT id, url, secret, events, enabled, last_status, last_error, last_fired_at, created_at FROM webhooks ORDER BY id ASC",
+                [],
+            )?
+        } catch {
+            e => fail storage_err(e)
+        }
+        let out: Vec<WebhookView> = []
+        for r in rows {
+            out.push(
+                WebhookView {
+                    id: r.id,
+                    url: r.url.clone(),
+                    secret_preview: mask_webhook_secret(r.secret),
+                    secret: "",
+                    events: r.events.clone(),
+                    enabled: r.enabled != 0,
+                    last_status: r.last_status,
+                    last_error: r.last_error.clone(),
+                    last_fired_at: r.last_fired_at,
+                    created_at: r.created_at,
+                },
+            )
+        }
+        out
+    }
+
+    fn list_webhooks_internal() -> Vec<WebhookRow> fails { AppError } {
+        try {
+            sql.query_as<WebhookRow>(
+                "SELECT id, url, secret, events, enabled, last_status, last_error, last_fired_at, created_at FROM webhooks WHERE enabled = 1 ORDER BY id ASC",
+                [],
+            )?
+        } catch {
+            e => fail storage_err(e)
+        }
+    }
+
+    fn get_webhook_internal(id: i64) -> WebhookRow fails { AppError } {
+        load_webhook_row(id)?
+    }
+
+    fn create_webhook(input: CreateWebhookInput) -> WebhookView fails { AppError } {
+        let url = validate_webhook_url(input.url)?
+        let ts = now_ms()
+        let rev = bump_sync_rev()?
+        let secret = if input.secret.trim().is_empty() {
+            generate_secret_hex(ts.to_u64() ^ (rev.to_u64() * 0x517C_C1B7u64))?
+        } else {
+            validate_required_text("webhook secret", input.secret, 256u64)?
+        }
+        let events = if input.events.trim().is_empty() { "*" } else { input.events.trim() }
+        let id_rows = try {
+            let _ = sql.exec(
+                "INSERT INTO webhooks(url, secret, events, enabled, last_status, last_error, last_fired_at, created_at) VALUES(?, ?, ?, 1, 0, '', 0, ?)",
+                [sql.text(url), sql.text(secret), sql.text(events), sql.int(ts)],
+            )?
+            sql.query_as<IdRow>("SELECT last_insert_rowid() AS id", [])?
+        } catch {
+            e => fail storage_err(e)
+        }
+        if id_rows.is_empty() {
+            fail .Storage { message: "failed to read created webhook id" }
+        }
+        WebhookView {
+            id: id_rows[0].id,
+            url,
+            secret_preview: mask_webhook_secret(secret),
+            secret,
+            events,
+            enabled: true,
+            last_status: 0,
+            last_error: "",
+            last_fired_at: 0,
+            created_at: ts,
+        }
+    }
+
+    fn update_webhook(id: i64, input: UpdateWebhookInput) -> WebhookView fails { AppError } {
+        let cur = load_webhook_row(id)?
+        let next_url = match input.url {
+            .Some(u) => validate_webhook_url(u)?
+            .None => cur.url.clone()
+        }
+        let next_events = match input.events {
+            .Some(ev) => if ev.trim().is_empty() { "*" } else { ev.trim() }
+            .None => cur.events.clone()
+        }
+        let next_enabled: i64 = match input.enabled {
+            .Some(flag) => if flag { 1 } else { 0 }
+            .None => cur.enabled
+        }
+        try {
+            let _ = sql.exec(
+                "UPDATE webhooks SET url = ?, events = ?, enabled = ? WHERE id = ?",
+                [sql.text(next_url), sql.text(next_events), sql.int(next_enabled), sql.int(id)],
+            )?
+        } catch {
+            e => fail storage_err(e)
+        }
+        WebhookView {
+            id,
+            url: next_url,
+            secret_preview: mask_webhook_secret(cur.secret),
+            secret: "",
+            events: next_events,
+            enabled: next_enabled != 0,
+            last_status: cur.last_status,
+            last_error: cur.last_error,
+            last_fired_at: cur.last_fired_at,
+            created_at: cur.created_at,
+        }
+    }
+
+    fn delete_webhook(id: i64) fails { AppError } {
+        let affected = try {
+            sql.exec("DELETE FROM webhooks WHERE id = ?", [sql.int(id)])?
+        } catch {
+            e => fail storage_err(e)
+        }
+        if affected == 0 {
+            fail .NotFound { entity: "webhook", id }
+        }
+    }
+
+    fn record_webhook_delivery(id: i64, status: i64, err: str, ts_ms: i64) fails { AppError } {
+        try {
+            let _ = sql.exec(
+                "UPDATE webhooks SET last_status = ?, last_error = ?, last_fired_at = ? WHERE id = ?",
+                [sql.int(status), sql.text(err), sql.int(ts_ms), sql.int(id)],
+            )?
+        } catch {
+            e => fail storage_err(e)
+        }
     }
 }

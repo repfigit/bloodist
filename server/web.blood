@@ -55,6 +55,12 @@ priv const ROUTE_TASKS_FILTER: u32 = 50u32
 priv const ROUTE_CALENDAR_TOKEN: u32 = 51u32
 priv const ROUTE_CALENDAR_ROTATE: u32 = 52u32
 priv const ROUTE_CALENDAR_ICS: u32 = 53u32
+priv const ROUTE_BRIEFING: u32 = 54u32
+priv const ROUTE_WEBHOOKS_LIST: u32 = 55u32
+priv const ROUTE_WEBHOOKS_CREATE: u32 = 56u32
+priv const ROUTE_WEBHOOKS_UPDATE: u32 = 57u32
+priv const ROUTE_WEBHOOKS_DELETE: u32 = 58u32
+priv const ROUTE_WEBHOOKS_TEST: u32 = 59u32
 
 priv const ANDROID_VERSION_CODE: i64 = 8
 priv const ANDROID_VERSION_NAME: str = "0.3.0"
@@ -186,7 +192,7 @@ priv fn parse_optional_i64(raw: str) -> Option<i64> {
     .Some(v)
 }
 
-priv fn handle_api(req: http.Request) -> http.Response needs { TodoStore, http.SseHub, ApiAuth } {
+priv fn handle_api(req: http.Request) -> http.Response needs { TodoStore, http.SseHub, http.Client, ApiAuth, std.sys.Clock } {
     let scope = try {
         check_auth(req)?
     } catch {
@@ -222,7 +228,103 @@ priv fn handle_api(req: http.Request) -> http.Response needs { TodoStore, http.S
             try {
                 let res = TodoStore.undo_last(actor)?
                 broadcast_sync("undo", res.entity_id)
+                let body = std.json.encode<UndoResult>(res)
+                fire_webhooks("undo", res.entity_id, body)
                 http.Response.json<UndoResult>(200u16, res)
+            } catch {
+                e => app_error_response(e)
+            }
+        }
+        ROUTE_BRIEFING => {
+            try {
+                http.Response.json<BriefingSummary>(200u16, TodoStore.briefing()?)
+                    .with_header("Cache-Control", "no-store")
+            } catch {
+                e => app_error_response(e)
+            }
+        }
+        ROUTE_WEBHOOKS_LIST => {
+            if !(scope is .Full) {
+                return http.Response.error_json(403u16, "forbidden", "webhooks require full-access token")
+            }
+            try {
+                http.Response.json<Vec<WebhookView>>(200u16, TodoStore.list_webhooks()?)
+                    .with_header("Cache-Control", "no-store")
+            } catch {
+                e => app_error_response(e)
+            }
+        }
+        ROUTE_WEBHOOKS_CREATE => {
+            if !(scope is .Full) {
+                return http.Response.error_json(403u16, "forbidden", "webhooks require full-access token")
+            }
+            let input = try { req.json<CreateWebhookInput>()? } catch {
+                http.Answered { answer } => return move answer
+            }
+            try {
+                let w = TodoStore.create_webhook(input)?
+                http.Response.json<WebhookView>(201u16, w)
+            } catch {
+                e => app_error_response(e)
+            }
+        }
+        ROUTE_WEBHOOKS_UPDATE => {
+            if !(scope is .Full) {
+                return http.Response.error_json(403u16, "forbidden", "webhooks require full-access token")
+            }
+            let input = try { req.json<UpdateWebhookInput>()? } catch {
+                http.Answered { answer } => return move answer
+            }
+            try {
+                let id = parse_id_param(req)?
+                let w = TodoStore.update_webhook(id, input)?
+                http.Response.json<WebhookView>(200u16, w)
+            } catch {
+                e => app_error_response(e)
+            }
+        }
+        ROUTE_WEBHOOKS_DELETE => {
+            if !(scope is .Full) {
+                return http.Response.error_json(403u16, "forbidden", "webhooks require full-access token")
+            }
+            try {
+                let id = parse_id_param(req)?
+                TodoStore.delete_webhook(id)?
+                http.Response.no_content()
+            } catch {
+                e => app_error_response(e)
+            }
+        }
+        ROUTE_WEBHOOKS_TEST => {
+            if !(scope is .Full) {
+                return http.Response.error_json(403u16, "forbidden", "webhooks require full-access token")
+            }
+            try {
+                let id = parse_id_param(req)?
+                let h = TodoStore.get_webhook_internal(id)?
+                let ts_ms = std.time.wall_ns() / 1_000_000
+                let body = "{\"event\":\"webhook.test\",\"entity_id\":$id,\"timestamp_ms\":$ts_ms,\"data\":{\"message\":\"Hello from Bloodist\"}}"
+                let (status, err, sig) = deliver_webhook_payload(
+                    WebhookDelivery {
+                        url: h.url,
+                        secret: h.secret,
+                        event: "webhook.test",
+                        delivery_id: "test-$id-$ts_ms",
+                        ts_ms,
+                        body,
+                    },
+                )
+                TodoStore.record_webhook_delivery(id, status, err, ts_ms)?
+                http.Response.json<WebhookTestResult>(
+                    200u16,
+                    WebhookTestResult {
+                        id,
+                        ok: status >= 200 && status < 300,
+                        status,
+                        error: err,
+                        signature: sig,
+                    },
+                )
             } catch {
                 e => app_error_response(e)
             }
@@ -471,6 +573,7 @@ priv fn handle_api(req: http.Request) -> http.Response needs { TodoStore, http.S
                 let t = TodoStore.create_task(input)?
                 if actor != "user" { TodoStore.tag_latest_activity(actor)? }
                 broadcast_sync("task_created", t.id)
+                fire_webhooks("task_created", t.id, std.json.encode<TaskView>(t))
                 http.Response.json<TaskView>(201u16, t)
             } catch {
                 e => app_error_response(e)
@@ -505,6 +608,7 @@ priv fn handle_api(req: http.Request) -> http.Response needs { TodoStore, http.S
                 let t = TodoStore.update_task(id, input)?
                 if actor != "user" { TodoStore.tag_latest_activity(actor)? }
                 broadcast_sync("task_updated", t.id)
+                fire_webhooks("task_updated", t.id, std.json.encode<TaskView>(t))
                 http.Response.json<TaskView>(200u16, t)
             } catch {
                 e => app_error_response(e)
@@ -516,6 +620,7 @@ priv fn handle_api(req: http.Request) -> http.Response needs { TodoStore, http.S
                 TodoStore.delete_task(id)?
                 if actor != "user" { TodoStore.tag_latest_activity(actor)? }
                 broadcast_sync("task_deleted", id)
+                fire_webhooks("task_deleted", id, "{\"id\":$id,\"deleted\":true}")
                 http.Response.no_content()
             } catch {
                 e => app_error_response(e)
@@ -527,6 +632,7 @@ priv fn handle_api(req: http.Request) -> http.Response needs { TodoStore, http.S
                 let t = TodoStore.complete_task(id)?
                 if actor != "user" { TodoStore.tag_latest_activity(actor)? }
                 broadcast_sync("task_completed", t.id)
+                fire_webhooks("task_completed", t.id, std.json.encode<TaskView>(t))
                 http.Response.json<TaskView>(200u16, t)
             } catch {
                 e => app_error_response(e)
@@ -538,6 +644,7 @@ priv fn handle_api(req: http.Request) -> http.Response needs { TodoStore, http.S
                 let t = TodoStore.reopen_task(id)?
                 if actor != "user" { TodoStore.tag_latest_activity(actor)? }
                 broadcast_sync("task_reopened", t.id)
+                fire_webhooks("task_reopened", t.id, std.json.encode<TaskView>(t))
                 http.Response.json<TaskView>(200u16, t)
             } catch {
                 e => app_error_response(e)
@@ -628,7 +735,7 @@ priv fn handle_download_text_with_url(path: str, content_type: str, public_url: 
     }
 }
 
-pub layer TodoExchange(apk_path: str, linux_dir: str, apple_dir: str, windows_dir: str, cli_path: str, public_url: str): http.Exchange needs { TodoStore, http.SseHub, ApiAuth, std.sys.Fs, std.sys.Clock } {
+pub layer TodoExchange(apk_path: str, linux_dir: str, apple_dir: str, windows_dir: str, cli_path: str, public_url: str): http.Exchange needs { TodoStore, http.SseHub, http.Client, ApiAuth, std.sys.Fs, std.sys.Clock } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/", ROUTE_INDEX)?
         b.add(.Get, "/favicon.svg", ROUTE_FAVICON_SVG)?
@@ -649,7 +756,13 @@ pub layer TodoExchange(apk_path: str, linux_dir: str, apple_dir: str, windows_di
         b.add(.Get, "/api/activity", ROUTE_ACTIVITY)?
         b.add(.Post, "/api/undo", ROUTE_UNDO)?
         b.add(.Get, "/api/stats", ROUTE_STATS)?
+        b.add(.Get, "/api/briefing", ROUTE_BRIEFING)?
         b.add(.Get, "/api/export", ROUTE_EXPORT)?
+        b.add(.Get, "/api/webhooks", ROUTE_WEBHOOKS_LIST)?
+        b.add(.Post, "/api/webhooks", ROUTE_WEBHOOKS_CREATE)?
+        b.add(.Patch, "/api/webhooks/{id}", ROUTE_WEBHOOKS_UPDATE)?
+        b.add(.Delete, "/api/webhooks/{id}", ROUTE_WEBHOOKS_DELETE)?
+        b.add(.Post, "/api/webhooks/{id}/test", ROUTE_WEBHOOKS_TEST)?
         b.add(.Get, "/api/events", ROUTE_EVENTS)?
         b.add(.Get, "/api/projects", ROUTE_PROJECTS_LIST)?
         b.add(.Post, "/api/projects", ROUTE_PROJECTS_CREATE)?
@@ -762,7 +875,8 @@ pub layer TodoExchange(apk_path: str, linux_dir: str, apple_dir: str, windows_di
             } catch {
                 e => return .Reply(app_error_response(e))
             }
-            return .Reply(handle_mcp_request(req, scope))
+            let actor = request_actor(req, scope)
+            return .Reply(handle_mcp_request(req, scope, actor))
         }
         if req.route_id() == ROUTE_APP_VERSION {
             let has_apk = !apk_path.is_empty() && (std.sys.Fs.exists(apk_path) ?? false)

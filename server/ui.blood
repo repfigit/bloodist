@@ -266,6 +266,7 @@ pub fn index_html() -> str {
       <div style="margin-top:auto;padding-top:14px;border-top:1px solid var(--border);display:grid;gap:4px">
         <button class="nav-btn" id="activity-btn"><span class="nav-left">🕒 <span class="nav-name">Activity &amp; Undo</span></span></button>
         <button class="nav-btn" id="calendar-btn"><span class="nav-left">📆 <span class="nav-name">Calendar Feed (.ics)</span></span></button>
+        <button class="nav-btn" id="webhooks-btn"><span class="nav-left">🪝 <span class="nav-name">Webhooks</span></span></button>
         <div style="display:flex;gap:6px;padding:4px 6px">
           <button class="mini-btn" style="flex:1" id="export-json-btn" title="Export JSON">Export JSON</button>
           <button class="mini-btn" style="flex:1" id="export-md-btn" title="Export Markdown">Export MD</button>
@@ -531,6 +532,26 @@ pub fn index_html() -> str {
           <button class="btn ghost" type="button" id="cal-close">Done</button>
           <button class="btn primary" type="button" id="cal-copy">Copy URL</button>
         </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal-backdrop" id="webhooks-modal">
+    <div class="modal">
+      <h2>Outbound Webhooks</h2>
+      <div class="hint">HMAC-SHA256 signed POST notifications on task events (<code>X-Bloodist-Signature: sha256=...</code>). Allows <code>https://</code> or local/Tailscale <code>http://</code>.</div>
+      <form style="display:grid;gap:8px" id="create-webhook-form">
+        <input id="wh-new-url" type="url" placeholder="https://example.com/hook or http://127.0.0.1:9000/hook" required />
+        <div class="quick-row">
+          <input class="grow" id="wh-new-events" type="text" value="*" placeholder="Events (* or task_created,task_completed)" />
+          <button class="btn primary" type="submit">Add Webhook</button>
+        </div>
+      </form>
+      <div id="wh-created-secret" class="hint" style="display:none;padding:8px;background:var(--panel-2);border-radius:8px;word-break:break-all"></div>
+      <div id="wh-list" style="display:grid;gap:8px"></div>
+      <div class="modal-actions">
+        <span></span>
+        <button class="btn ghost" type="button" id="wh-close">Done</button>
       </div>
     </div>
   </div>
@@ -1597,6 +1618,73 @@ pub fn index_html() -> str {
       document.getElementById('cal-url').value = window.location.origin + info.url;
       showToast('Rotated calendar feed secret');
     };
+
+    async function renderWebhooksModal() {
+      const box = document.getElementById('wh-list');
+      try {
+        const items = await api('/api/webhooks');
+        if (!items.length) {
+          box.innerHTML = '<div class="hint">No webhooks configured yet.</div>';
+          return;
+        }
+        box.innerHTML = items.map(w => `<div class="comment-item" style="align-items:center">
+          <div style="min-width:0;flex:1">
+            <div style="font-weight:600;word-break:break-all">${esc(w.url)}</div>
+            <div class="hint">events: ${esc(w.events)} · secret: ${esc(w.secret_preview)} · ${w.enabled ? 'enabled' : 'paused'}${w.last_status ? ' · HTTP ' + w.last_status : ''}${w.last_error ? ' · ' + esc(w.last_error) : ''}</div>
+          </div>
+          <div style="display:flex;gap:4px">
+            <button class="mini-btn" type="button" onclick="testWebhook(${w.id})">Test</button>
+            <button class="mini-btn" type="button" onclick="toggleWebhook(${w.id}, ${!w.enabled})">${w.enabled ? 'Pause' : 'Enable'}</button>
+            <button class="mini-btn" style="color:#f87171" type="button" onclick="removeWebhook(${w.id})">✕</button>
+          </div>
+        </div>`).join('');
+      } catch (err) {
+        box.innerHTML = `<div class="hint">${esc(err.message)}</div>`;
+      }
+    }
+
+    window.testWebhook = async (id) => {
+      const res = await api(`/api/webhooks/${id}/test`, { method: 'POST' });
+      showToast(res.ok ? `Webhook #${id} OK (HTTP ${res.status})` : `Webhook #${id} failed: ${res.error || res.status}`);
+      await renderWebhooksModal();
+    };
+
+    window.toggleWebhook = async (id, enabled) => {
+      await api(`/api/webhooks/${id}`, { method: 'PATCH', body: JSON.stringify({ enabled }) });
+      await renderWebhooksModal();
+    };
+
+    window.removeWebhook = async (id) => {
+      await api(`/api/webhooks/${id}`, { method: 'DELETE' });
+      await renderWebhooksModal();
+    };
+
+    document.getElementById('webhooks-btn').onclick = async () => {
+      closeSidebarMobile();
+      document.getElementById('wh-created-secret').style.display = 'none';
+      document.getElementById('webhooks-modal').classList.add('open');
+      await renderWebhooksModal();
+    };
+    document.getElementById('wh-close').onclick = () => document.getElementById('webhooks-modal').classList.remove('open');
+    document.getElementById('webhooks-modal').onclick = (e) => { if (e.target.id === 'webhooks-modal') document.getElementById('webhooks-modal').classList.remove('open'); };
+    document.getElementById('create-webhook-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const urlEl = document.getElementById('wh-new-url');
+      const evEl = document.getElementById('wh-new-events');
+      try {
+        const created = await api('/api/webhooks', {
+          method: 'POST',
+          body: JSON.stringify({ url: urlEl.value.trim(), events: evEl.value.trim() || '*' }),
+        });
+        urlEl.value = '';
+        const secBox = document.getElementById('wh-created-secret');
+        secBox.style.display = '';
+        secBox.textContent = `Signing secret (save now, shown once): ${created.secret}`;
+        await renderWebhooksModal();
+      } catch (err) {
+        showToast(err.message || 'Invalid webhook');
+      }
+    });
 
     document.getElementById('undo-btn').onclick = performUndo;
     document.getElementById('act-undo-btn').onclick = performUndo;
