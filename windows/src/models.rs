@@ -1,12 +1,20 @@
 use serde::{Deserialize, Serialize};
 
-pub const APP_VERSION: &str = "0.4.0";
+pub const APP_VERSION: &str = "0.4.1";
+pub const REPO_URL: &str = "https://github.com/repfigit/bloodist";
+pub const STAR_PROMPT_PERIOD_SECS: i64 = 14 * 24 * 60 * 60;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     pub server_url: String,
     #[serde(default)]
     pub api_key: String,
+    #[serde(default)]
+    pub star_prompt_first_seen: i64,
+    #[serde(default)]
+    pub star_prompt_last_shown: i64,
+    #[serde(default)]
+    pub star_prompt_never: bool,
 }
 
 impl Default for AppConfig {
@@ -15,6 +23,9 @@ impl Default for AppConfig {
             server_url: std::env::var("TODO_SERVER_URL")
                 .unwrap_or_else(|_| "http://127.0.0.1:8095".to_string()),
             api_key: std::env::var("TODO_API_KEY").unwrap_or_default(),
+            star_prompt_first_seen: 0,
+            star_prompt_last_shown: 0,
+            star_prompt_never: false,
         }
     }
 }

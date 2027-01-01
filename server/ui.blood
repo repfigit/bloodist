@@ -220,6 +220,12 @@ pub fn index_html() -> str {
     .kanban-col.drop-over { border-color: var(--accent); background: rgba(222,76,74,0.08); }
     .kanban-col-head { display: flex; justify-content: space-between; align-items: center; gap: 6px; padding: 2px 4px 6px; border-bottom: 1px solid var(--border); font-weight: 700; font-size: 0.88rem; }
     .content.wide { max-width: 100%; }
+    .star-banner {
+      display: none; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+      background: rgba(245, 158, 11, 0.10); border: 1px solid rgba(245, 158, 11, 0.30);
+      border-radius: 10px; padding: 9px 14px; margin-bottom: 14px; font-size: 0.85rem;
+    }
+    .star-banner.show { display: flex; }
   </style>
 </head>
 <body>
@@ -290,6 +296,14 @@ pub fn index_html() -> str {
       </div>
 
       <div class="content" id="main-content">
+        <div class="star-banner" id="star-banner">
+          <span>⭐ Enjoying <strong>Bloodist</strong>? Star the repo on GitHub to support the project.</span>
+          <div style="display:flex;gap:6px;align-items:center">
+            <a class="mini-btn" id="star-go-btn" href="https://github.com/repfigit/bloodist" target="_blank" rel="noopener noreferrer" style="text-decoration:none;color:#fcd34d;border-color:rgba(245,158,11,0.5)">⭐ Star on GitHub</a>
+            <button class="mini-btn" type="button" id="star-later-btn">Later</button>
+            <button class="mini-btn" type="button" id="star-never-btn">Don't ask again</button>
+          </div>
+        </div>
         <form class="quick-add" id="quick-add-form">
           <div class="quick-row">
             <input class="grow" id="qa-content" type="text" placeholder="Quick add: e.g. Dentist tomorrow at 2:30pm for 45m p2 #Health @errands" required />
@@ -1739,6 +1753,41 @@ pub fn index_html() -> str {
       }
     });
 
+    function initStarPrompt() {
+      const KEY = 'bloodist_star_prompt';
+      const PERIOD_MS = 14 * 24 * 60 * 60 * 1000;
+      const now = Date.now();
+      let st = {};
+      try { st = JSON.parse(localStorage.getItem(KEY) || '{}') || {}; } catch (_) { st = {}; }
+      if (st.never) return;
+      if (!st.firstSeen) {
+        st.firstSeen = now;
+        localStorage.setItem(KEY, JSON.stringify(st));
+        return;
+      }
+      const ref = st.lastShown || st.firstSeen;
+      if (now - ref < PERIOD_MS) return;
+      const banner = document.getElementById('star-banner');
+      if (!banner) return;
+      banner.classList.add('show');
+      document.getElementById('star-go-btn').onclick = () => {
+        st.never = true;
+        localStorage.setItem(KEY, JSON.stringify(st));
+        banner.classList.remove('show');
+      };
+      document.getElementById('star-later-btn').onclick = () => {
+        st.lastShown = Date.now();
+        localStorage.setItem(KEY, JSON.stringify(st));
+        banner.classList.remove('show');
+      };
+      document.getElementById('star-never-btn').onclick = () => {
+        st.never = true;
+        localStorage.setItem(KEY, JSON.stringify(st));
+        banner.classList.remove('show');
+      };
+    }
+
+    initStarPrompt();
     updateAuthUi();
     connectSse();
     refresh();

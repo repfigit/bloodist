@@ -22,7 +22,9 @@ from gi.repository import Adw, Gdk, Gio, GLib, Gtk  # noqa: E402
 
 
 APP_ID = "com.todoapp.linux"
-APP_VERSION = "0.4.0"
+APP_VERSION = "0.4.1"
+REPO_URL = "https://github.com/repfigit/bloodist"
+STAR_PROMPT_PERIOD_SECS = 14 * 24 * 60 * 60
 CONFIG_DIR = os.path.expanduser("~/.config/todo-app")
 DATA_DIR = os.path.expanduser("~/.local/share/todo-app")
 CONFIG_PATH = os.path.join(CONFIG_DIR, "config.json")
@@ -390,6 +392,26 @@ class TodoWindow(Adw.ApplicationWindow):
         self.update_box.append(self.update_btn)
         self.update_box.set_visible(False)
         main_box.append(self.update_box)
+
+        # Periodic Star-on-GitHub banner (every 14 days after first run, with Don't ask again)
+        self.star_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.star_box.add_css_class("banner-update")
+        star_lbl = Gtk.Label(label="⭐ Enjoying Bloodist? Star it on GitHub to support the project.", xalign=0, hexpand=True)
+        star_go = Gtk.Button(label="⭐ Star on GitHub")
+        star_go.add_css_class("flat")
+        star_go.connect("clicked", lambda *_: self._on_star_action("star"))
+        star_later = Gtk.Button(label="Later")
+        star_later.add_css_class("flat")
+        star_later.connect("clicked", lambda *_: self._on_star_action("later"))
+        star_never = Gtk.Button(label="Don't ask again")
+        star_never.add_css_class("flat")
+        star_never.connect("clicked", lambda *_: self._on_star_action("never"))
+        self.star_box.append(star_lbl)
+        self.star_box.append(star_go)
+        self.star_box.append(star_later)
+        self.star_box.append(star_never)
+        self.star_box.set_visible(self._should_show_star_prompt())
+        main_box.append(self.star_box)
 
         # Offline / status banner
         self.banner_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
@@ -763,6 +785,32 @@ class TodoWindow(Adw.ApplicationWindow):
     def _select_nav(self, target: tuple):
         self.active_nav = target
         self._render_all()
+
+    def _should_show_star_prompt(self) -> bool:
+        if self.config.get("star_prompt_never"):
+            return False
+        now = int(time.time())
+        first = int(self.config.get("star_prompt_first_seen") or 0)
+        if first <= 0:
+            self.config["star_prompt_first_seen"] = now
+            save_config(self.config)
+            return False
+        ref = int(self.config.get("star_prompt_last_shown") or first)
+        return (now - ref) >= STAR_PROMPT_PERIOD_SECS
+
+    def _on_star_action(self, action: str) -> None:
+        if action == "star":
+            try:
+                Gio.AppInfo.launch_default_for_uri(REPO_URL, None)
+            except Exception:
+                pass
+            self.config["star_prompt_never"] = True
+        elif action == "never":
+            self.config["star_prompt_never"] = True
+        else:
+            self.config["star_prompt_last_shown"] = int(time.time())
+        save_config(self.config)
+        self.star_box.set_visible(False)
 
     def _trigger_undo(self) -> None:
         def worker():

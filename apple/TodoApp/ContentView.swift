@@ -31,6 +31,17 @@ struct ContentView: View {
         }
     }
 
+    @Environment(\.openURL) private var openURL
+    @AppStorage("starPromptFirstSeen") private var starFirstSeen: Double = 0
+    @AppStorage("starPromptLastShown") private var starLastShown: Double = 0
+    @AppStorage("starPromptNever") private var starNever: Bool = false
+
+    private var shouldShowStarPrompt: Bool {
+        if starNever || starFirstSeen <= 0 { return false }
+        let ref = starLastShown > 0 ? starLastShown : starFirstSeen
+        return (Date().timeIntervalSince1970 - ref) >= (14 * 24 * 60 * 60)
+    }
+
     var body: some View {
         NavigationSplitView {
             List(selection: navSelection) {
@@ -131,6 +142,11 @@ struct ContentView: View {
                 }
             }
             .navigationTitle("Bloodist")
+            .onAppear {
+                if starFirstSeen == 0 {
+                    starFirstSeen = Date().timeIntervalSince1970
+                }
+            }
             .toolbar {
                 ToolbarItem(placement: .automatic) {
                     Circle()
@@ -141,6 +157,33 @@ struct ContentView: View {
             }
         } detail: {
             VStack(spacing: 0) {
+                if shouldShowStarPrompt {
+                    HStack(spacing: 8) {
+                        Text("★ Enjoying Bloodist? Star it on GitHub.")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(TodoPalette.p2)
+                        Spacer()
+                        Button("★ Star") {
+                            starNever = true
+                            if let url = URL(string: "https://github.com/repfigit/bloodist") {
+                                openURL(url)
+                            }
+                        }
+                        .font(.caption.weight(.semibold))
+                        Button("Later") {
+                            starLastShown = Date().timeIntervalSince1970
+                        }
+                        .font(.caption)
+                        Button("Don't ask again") {
+                            starNever = true
+                        }
+                        .font(.caption)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 7)
+                    .background(TodoPalette.p2.opacity(0.14))
+                }
+
                 if let msg = store.statusMessage {
                     HStack {
                         Image(systemName: "wifi.slash")

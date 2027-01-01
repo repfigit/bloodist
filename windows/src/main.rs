@@ -123,7 +123,12 @@ impl TodoWindowsApp {
         cc.egui_ctx.set_visuals(visuals);
 
         let disk = Arc::new(DiskStore::new());
-        let config = disk.load_config();
+        let mut config = disk.load_config();
+        let now_secs = chrono::Utc::now().timestamp();
+        if config.star_prompt_first_seen == 0 {
+            config.star_prompt_first_seen = now_secs;
+            disk.save_config(&config);
+        }
         let mut cache = disk.load_cache();
         if cache.snapshot.today.is_empty() {
             cache.snapshot.today = today_local_iso();
@@ -1131,6 +1136,52 @@ impl eframe::App for TodoWindowsApp {
                     });
             }
 
+            // Periodic Star-on-GitHub banner (every 14 days after first run, with Don't ask again)
+            let show_star = {
+                let st = self.shared.lock().unwrap();
+                let c = &st.config;
+                if c.star_prompt_never || c.star_prompt_first_seen <= 0 {
+                    false
+                } else {
+                    let ref_ts = if c.star_prompt_last_shown > 0 {
+                        c.star_prompt_last_shown
+                    } else {
+                        c.star_prompt_first_seen
+                    };
+                    (chrono::Utc::now().timestamp() - ref_ts) >= STAR_PROMPT_PERIOD_SECS
+                }
+            };
+            if show_star {
+                egui::Frame::NONE
+                    .fill(Color32::from_rgba_unmultiplied(245, 158, 11, 28))
+                    .inner_margin(egui::Margin::symmetric(12, 6))
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new("★ Enjoying Bloodist? Star it on GitHub to support the project.")
+                                    .color(Color32::from_rgb(0xFC, 0xD3, 0x4D))
+                                    .small(),
+                            );
+                            if ui.small_button("★ Star on GitHub").clicked() {
+                                ctx.open_url(egui::OpenUrl::new_tab(REPO_URL));
+                                let mut st = self.shared.lock().unwrap();
+                                st.config.star_prompt_never = true;
+                                self.disk.save_config(&st.config);
+                            }
+                            if ui.small_button("Later").clicked() {
+                                let mut st = self.shared.lock().unwrap();
+                                st.config.star_prompt_last_shown = chrono::Utc::now().timestamp();
+                                self.disk.save_config(&st.config);
+                            }
+                            if ui.small_button("Don't ask again").clicked() {
+                                let mut st = self.shared.lock().unwrap();
+                                st.config.star_prompt_never = true;
+                                self.disk.save_config(&st.config);
+                            }
+                        });
+                    });
+            }
+
             // Offline / pending banner
             if offline_msg.is_some() || pending_n > 0 {
                 egui::Frame::NONE
@@ -1932,9 +1983,11 @@ impl eframe::App for TodoWindowsApp {
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
                         if ui.button("Save & Test").clicked() {
+                            let prev = self.shared.lock().unwrap().config.clone();
                             let cfg = AppConfig {
                                 server_url: self.settings_url.trim().trim_end_matches('/').to_string(),
                                 api_key: self.settings_key.trim().to_string(),
+                                ..prev
                             };
                             self.disk.save_config(&cfg);
                             self.shared.lock().unwrap().config = cfg.clone();

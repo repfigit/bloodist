@@ -453,6 +453,69 @@ fun TodoAppScreen(vm: TodoViewModel, quickAddSignal: Int = 0) {
                     }
                 }
 
+                val context = androidx.compose.ui.platform.LocalContext.current
+                val starPrefs = remember(context) { context.getSharedPreferences("todo_prefs", android.content.Context.MODE_PRIVATE) }
+                var showStarPrompt by remember {
+                    val never = starPrefs.getBoolean("star_prompt_never", false)
+                    val nowSec = System.currentTimeMillis() / 1000L
+                    val first = starPrefs.getLong("star_prompt_first_seen", 0L)
+                    if (first == 0L) {
+                        starPrefs.edit().putLong("star_prompt_first_seen", nowSec).apply()
+                        mutableStateOf(false)
+                    } else {
+                        val ref = starPrefs.getLong("star_prompt_last_shown", first)
+                        mutableStateOf(!never && (nowSec - ref) >= 14L * 24L * 60L * 60L)
+                    }
+                }
+                if (showStarPrompt) {
+                    Surface(
+                        color = Color(0xFF2A2416),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                "★ Enjoying Bloodist?",
+                                color = Color(0xFFFCD34D),
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.weight(1f),
+                            )
+                            TextButton(
+                                onClick = {
+                                    starPrefs.edit().putBoolean("star_prompt_never", true).apply()
+                                    showStarPrompt = false
+                                    runCatching {
+                                        context.startActivity(
+                                            android.content.Intent(
+                                                android.content.Intent.ACTION_VIEW,
+                                                android.net.Uri.parse("https://github.com/repfigit/bloodist"),
+                                            ),
+                                        )
+                                    }
+                                },
+                                contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                            ) { Text("Star", color = Color(0xFFFCD34D), fontSize = 12.sp) }
+                            TextButton(
+                                onClick = {
+                                    starPrefs.edit().putLong("star_prompt_last_shown", System.currentTimeMillis() / 1000L).apply()
+                                    showStarPrompt = false
+                                },
+                                contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                            ) { Text("Later", color = Color(0xFF93A0B8), fontSize = 12.sp) }
+                            TextButton(
+                                onClick = {
+                                    starPrefs.edit().putBoolean("star_prompt_never", true).apply()
+                                    showStarPrompt = false
+                                },
+                                contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                            ) { Text("Don't ask", color = Color(0xFF93A0B8), fontSize = 12.sp) }
+                        }
+                    }
+                }
+
                 if (statusMsg != null) {
                     Surface(
                         color = Color(0xFF2B1C1E),
