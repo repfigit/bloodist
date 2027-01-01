@@ -42,6 +42,8 @@ struct TaskItem: Codable, Identifiable, Equatable, Hashable {
     var priority: Int
     var priorityCode: String
     var dueDate: String
+    var dueTime: String?
+    var durationMins: Int?
     var dueString: String
     var isRecurring: Bool
     var deadline: String
@@ -59,6 +61,8 @@ struct TaskItem: Codable, Identifiable, Equatable, Hashable {
         case parentId = "parent_id"
         case priorityCode = "priority_code"
         case dueDate = "due_date"
+        case dueTime = "due_time"
+        case durationMins = "duration_mins"
         case dueString = "due_string"
         case isRecurring = "is_recurring"
         case completedAt = "completed_at"

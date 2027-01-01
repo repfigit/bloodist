@@ -1,0 +1,56 @@
+name: Bloodist CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  privacy-and-python:
+    name: Privacy Gate & Python Clients (Linux GTK4 / CLI / Importer)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Syntax check Python clients & tools
+        run: |
+          python3 -m py_compile linux/todo_gtk.py cli/todo tools/import_todoist.py
+      - name: Privacy hygiene check (no private tailnet/IP/token leaks)
+        run: |
+          if grep -rnE 'tail[0-9a-f]{6}\.ts\.net|100\.112\.189\.' . --exclude-dir=.git --exclude='todo.db*'; then
+            echo "Private tailnet reference detected!" >&2
+            exit 1
+          fi
+
+  windows-rust:
+    name: Windows x86_64 Cross-Check (Rust / egui)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install MinGW-w64
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-mingw-w64-x86-64
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnu
+      - name: Cross-check Windows binary
+        working-directory: windows
+        run: cargo check --release --target x86_64-pc-windows-gnu
+
+  android-kotlin:
+    name: Android APK Build (Kotlin / Jetpack Compose / Room)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Assemble debug APK
+        working-directory: android
+        run: gradle assembleDebug --no-daemon

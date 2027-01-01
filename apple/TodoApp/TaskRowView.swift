@@ -54,7 +54,9 @@ struct TaskRowView: View {
                                 Image(systemName: "repeat")
                                     .font(.caption2)
                             }
-                            Text(isToday ? "Today" : task.dueDate)
+                            let tm = (task.dueTime ?? "").isEmpty ? "" : " \(task.dueTime!)"
+                            let dur = (task.durationMins ?? 0) > 0 ? " · \(task.durationMins!)m" : ""
+                            Text((isToday ? "Today" : task.dueDate) + tm + dur)
                                 .font(.caption)
                         }
                         .foregroundStyle(color)

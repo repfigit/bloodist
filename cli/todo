@@ -70,7 +70,9 @@ def print_tasks(tasks: list, as_json: bool) -> None:
     for t in tasks:
         mark = "✓" if t.get("completed") else "○"
         p = t.get("priority_code") or "P4"
-        due = f" [{t['due_date']}{' ↻' if t.get('is_recurring') else ''}]" if t.get("due_date") else ""
+        tm = f" {t['due_time']}" if t.get("due_time") else ""
+        dur = f" · {t['duration_mins']}m" if (t.get("duration_mins") or 0) > 0 else ""
+        due = f" [{t['due_date']}{tm}{dur}{' ↻' if t.get('is_recurring') else ''}]" if t.get("due_date") else ""
         lbls = " " + " ".join(f"@{l}" for l in (t.get("labels") or [])) if t.get("labels") else ""
         print(f"{t['id']:>4}  {mark} {p}  {t['content']}{due}{lbls}")
 
@@ -141,6 +143,8 @@ def main() -> int:
     sp_edit.add_argument("--desc", default=None)
     sp_edit.add_argument("--project", default=None)
     sp_edit.add_argument("--due", default=None)
+    sp_edit.add_argument("--time", default=None, help="Due time HH:MM (24-hour)")
+    sp_edit.add_argument("--duration", type=int, default=None, help="Duration in minutes")
     sp_edit.add_argument("--deadline", default=None)
     sp_edit.add_argument("--priority", type=int, choices=[1, 2, 3, 4], default=None)
     sp_edit.add_argument("--labels", default=None, help="Comma-separated labels")
@@ -165,6 +169,30 @@ def main() -> int:
     sp_lbl.add_argument("--add", default="")
     sp_lbl.add_argument("--color", default="charcoal")
     sp_lbl.add_argument("--json", action="store_true", dest="sub_json")
+
+    sp_flt = sub.add_parser("filter", help="Run a Bloodist Filter DSL query")
+    sp_flt.add_argument("query", nargs="+")
+    sp_flt.add_argument("--json", action="store_true", dest="sub_json")
+
+    sp_br = sub.add_parser("briefing", help="Show structured daily briefing")
+    sp_br.add_argument("--json", action="store_true", dest="sub_json")
+
+    sp_undo = sub.add_parser("undo", help="Undo the most recent reversible mutation")
+    sp_undo.add_argument("--json", action="store_true", dest="sub_json")
+
+    sp_act = sub.add_parser("activity", help="Show recent audit/activity log")
+    sp_act.add_argument("--limit", type=int, default=20)
+    sp_act.add_argument("--json", action="store_true", dest="sub_json")
+
+    sp_stats = sub.add_parser("stats", help="Show completion stats and streak")
+    sp_stats.add_argument("--json", action="store_true", dest="sub_json")
+
+    sp_exp = sub.add_parser("export", help="Export tasks as json or md")
+    sp_exp.add_argument("--format", default="json", choices=["json", "md"])
+
+    sp_cal = sub.add_parser("calendar", help="Show or rotate revocable .ics calendar feed URL")
+    sp_cal.add_argument("--rotate", action="store_true")
+    sp_cal.add_argument("--json", action="store_true", dest="sub_json")
 
     args = p.parse_args()
     as_json = bool(args.json or getattr(args, "sub_json", False))
@@ -223,6 +251,10 @@ def main() -> int:
             patch["project_id"] = resolve_project_id(args.project)
         if args.due is not None:
             patch["due_date"] = "" if args.due == "" else resolve_due_expr(args.due)
+        if args.time is not None:
+            patch["due_time"] = args.time
+        if args.duration is not None:
+            patch["duration_mins"] = args.duration
         if args.deadline is not None:
             patch["deadline"] = args.deadline
         if args.priority is not None:
@@ -259,6 +291,55 @@ def main() -> int:
             else:
                 for lb in lbls:
                     print(f"{lb['id']:>4}  @{lb['name']} ({lb.get('color', 'charcoal')})")
+    elif args.cmd == "filter":
+        q = " ".join(args.query)
+        tasks = request_json("GET", f"/api/tasks/filter?{urllib.parse.urlencode({'q': q})}") or []
+        print_tasks(tasks, as_json)
+    elif args.cmd == "briefing":
+        br = request_json("GET", "/api/briefing")
+        if as_json:
+            print(json.dumps(br, indent=2))
+        else:
+            st = br["stats"]
+            print(f"Bloodist Briefing — {br['today']}  (today={br['counts']['today']} overdue={br['counts']['overdue']} streak={st['current_streak_days']}d)")
+            if br["due_today"]:
+                print("\nToday:")
+                print_tasks(br["due_today"], False)
+            if br["overdue"]:
+                print("\nOverdue:")
+                print_tasks(br["overdue"], False)
+            if br["inbox_triage"]:
+                print("\nInbox Triage:")
+                print_tasks(br["inbox_triage"], False)
+    elif args.cmd == "undo":
+        res = request_json("POST", "/api/undo", {})
+        print(json.dumps(res, indent=2) if as_json else f"Undid: {res.get('summary') or res.get('action')}")
+    elif args.cmd == "activity":
+        act = request_json("GET", f"/api/activity?limit={args.limit}") or []
+        if as_json:
+            print(json.dumps(act, indent=2))
+        else:
+            for a in act:
+                flag = " [undone]" if a.get("undone") else ""
+                print(f"rev #{a['rev']:<4} [{a['actor']}] {a['summary'] or a['action']}{flag}")
+    elif args.cmd == "stats":
+        st = request_json("GET", "/api/stats")
+        if as_json:
+            print(json.dumps(st, indent=2))
+        else:
+            print(f"Completed today: {st['completed_today']} | 7d: {st['completed_7d']} | total: {st['total_completed']} | streak: {st['current_streak_days']}d")
+    elif args.cmd == "export":
+        url = server_url() + f"/api/export?format={args.format}"
+        headers = {"Cache-Control": "no-cache"}
+        if api_key():
+            headers["Authorization"] = f"Bearer {api_key()}"
+        req = urllib.request.Request(url, headers=headers, method="GET")
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            sys.stdout.write(resp.read().decode("utf-8"))
+    elif args.cmd == "calendar":
+        info = request_json("POST", "/api/calendar/token/rotate", {}) if args.rotate else request_json("GET", "/api/calendar/token")
+        full_url = server_url() + info["url"]
+        print(json.dumps({**info, "full_url": full_url}, indent=2) if as_json else full_url)
     return 0
 
 

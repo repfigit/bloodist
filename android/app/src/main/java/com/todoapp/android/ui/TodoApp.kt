@@ -783,8 +783,10 @@ private fun TaskCard(
                                 Icon(Icons.Default.Repeat, null, tint = dueCol, modifier = Modifier.size(13.dp))
                                 Spacer(Modifier.width(3.dp))
                             }
+                            val tm = if (task.dueTime.isNotEmpty()) " ${task.dueTime}" else ""
+                            val dur = if (task.durationMins > 0) " · ${task.durationMins}m" else ""
                             Text(
-                                text = if (isToday) "Today" else task.dueDate,
+                                text = (if (isToday) "Today" else task.dueDate) + tm + dur,
                                 fontSize = 12.sp,
                                 color = dueCol,
                             )

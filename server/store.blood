@@ -166,9 +166,13 @@ priv fn record_completion(task_id: i64, content: str, due_date: str, ts: i64) ne
     }
 }
 
-priv fn date_iso_from_ms(ms: i64) -> str {
+priv fn date_iso_from_ms(ms: i64) -> str needs { std.sys.Clock } {
     let ts = std.time.Timestamp { ns: ms * 1_000_000 }
-    let dt = std.time.utc(ts)
+    let dt = try {
+        std.time.local(ts)?
+    } catch {
+        std.sys.IoError { .. } => std.time.utc(ts)
+    }
     std.time.format_date(dt.date)
 }
 

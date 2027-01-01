@@ -1,6 +1,6 @@
 # Bloodist — Audit, 100x Vision & Upgrade Roadmap
 
-> Status: Sprint 3 Complete (awaiting commit gate) — ready for Sprint 4.
+> Status: All 4 Sprints + Phase 5 Isolated Sandbox Simulation Complete (awaiting Sprint 4 commit gate).
 
 ## Phase 1: Codebase Audit
 
@@ -85,5 +85,5 @@
 ### Sprint Progress
 - [x] **Sprint 1:** Auth Hardening, Activity/Undo Log, Delta Sync & Verification Core *(committed `76edf50`)*
 - [x] **Sprint 2:** Power Productivity — Due Times, Filter DSL, Sections/Kanban & Live `.ics` Feed *(committed `f0736de`)*
-- [x] **Sprint 3:** Agent-Native 100x — MCP Resources/Prompts, Daily Briefing, Attribution & Webhooks *(complete, awaiting commit gate)*
-- [ ] **Sprint 4:** Native Client `v0.4.0` Rollout, CI Pipeline & Isolated Sandbox Simulation
+- [x] **Sprint 3:** Agent-Native 100x — MCP Resources/Prompts, Daily Briefing, Attribution & Webhooks *(committed `4cc9f21`)*
+- [x] **Sprint 4:** Native Client `v0.4.0` Rollout, CI Pipeline & Isolated Sandbox Simulation *(complete, awaiting commit gate)*

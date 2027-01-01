@@ -22,7 +22,7 @@ from gi.repository import Adw, Gdk, Gio, GLib, Gtk  # noqa: E402
 
 
 APP_ID = "com.todoapp.linux"
-APP_VERSION = "0.3.0"
+APP_VERSION = "0.4.0"
 CONFIG_DIR = os.path.expanduser("~/.config/todo-app")
 DATA_DIR = os.path.expanduser("~/.local/share/todo-app")
 CONFIG_PATH = os.path.join(CONFIG_DIR, "config.json")
@@ -369,6 +369,10 @@ class TodoWindow(Adw.ApplicationWindow):
         sync_btn.connect("clicked", lambda *_: self.trigger_sync())
         main_header.pack_end(sync_btn)
 
+        undo_btn = Gtk.Button(icon_name="edit-undo-symbolic", tooltip_text="Undo last change")
+        undo_btn.connect("clicked", lambda *_: self._trigger_undo())
+        main_header.pack_end(undo_btn)
+
         new_task_btn = Gtk.Button(icon_name="list-add-symbolic", tooltip_text="New task")
         new_task_btn.add_css_class("accent-btn")
         new_task_btn.connect("clicked", lambda *_: self._open_task_detail(None))
@@ -707,7 +711,9 @@ class TodoWindow(Adw.ApplicationWindow):
         today = self._today()
         if due:
             prefix = "↻ " if task.get("is_recurring") else "📅 "
-            dlbl = Gtk.Label(label=f"{prefix}{'Today' if due == today else due}")
+            tm = f" {task['due_time']}" if task.get("due_time") else ""
+            dur = f" · {task['duration_mins']}m" if (task.get("duration_mins") or 0) > 0 else ""
+            dlbl = Gtk.Label(label=f"{prefix}{'Today' if due == today else due}{tm}{dur}")
             if not comp and due < today:
                 dlbl.add_css_class("overdue-text")
             elif due == today:
@@ -757,6 +763,17 @@ class TodoWindow(Adw.ApplicationWindow):
     def _select_nav(self, target: tuple):
         self.active_nav = target
         self._render_all()
+
+    def _trigger_undo(self) -> None:
+        def worker():
+            try:
+                res = self.api.request("POST", "/api/undo", {})
+                msg = f"Undid: {res.get('summary') or res.get('action')}" if isinstance(res, dict) else "Undone"
+                GLib.idle_add(self._show_toast, msg)
+                self.trigger_sync()
+            except Exception as exc:
+                GLib.idle_add(self._show_toast, f"Undo: {exc}")
+        threading.Thread(target=worker, daemon=True).start()
 
     def _on_search_changed(self, entry):
         self.search_query = entry.get_text()

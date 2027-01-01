@@ -423,6 +423,8 @@ impl TodoWindowsApp {
                 priority: prio,
                 priority_code: priority_code(prio).to_string(),
                 due_date: due_date.clone(),
+                due_time: payload["due_time"].as_str().unwrap_or("").to_string(),
+                duration_mins: payload["duration_mins"].as_i64().unwrap_or(0),
                 due_string: payload["due_string"].as_str().unwrap_or("").to_string(),
                 is_recurring: payload["is_recurring"].as_bool().unwrap_or(false),
                 deadline: payload["deadline"].as_str().unwrap_or("").to_string(),
@@ -733,7 +735,9 @@ impl TodoWindowsApp {
                             };
                             let prefix = if task.is_recurring { "↻ " } else { "" };
                             let label = if is_tod { "Today" } else { &task.due_date };
-                            ui.label(RichText::new(format!("{}{}", prefix, label)).small().color(col));
+                            let tm = if task.due_time.is_empty() { String::new() } else { format!(" {}", task.due_time) };
+                            let dur = if task.duration_mins > 0 { format!(" · {}m", task.duration_mins) } else { String::new() };
+                            ui.label(RichText::new(format!("{}{}{}{}", prefix, label, tm, dur)).small().color(col));
                         }
                         if !task.deadline.is_empty() {
                             ui.label(
@@ -1168,6 +1172,31 @@ impl eframe::App for TodoWindowsApp {
                         .clicked()
                     {
                         self.trigger_sync();
+                    }
+                    if ui.button("↶ Undo").clicked() {
+                        let api = self.api.clone();
+                        let cfg = self.shared.lock().unwrap().config.clone();
+                        let shared = self.shared.clone();
+                        let disk = self.disk.clone();
+                        let ctx = self.egui_ctx.clone();
+                        thread::spawn(move || {
+                            match api.request_raw(&cfg, "POST", "/api/undo", "{}") {
+                                Ok(_) => {
+                                    if let Ok(snap) = api.fetch_sync(&cfg) {
+                                        let mut s = shared.lock().unwrap();
+                                        s.cache.snapshot = snap;
+                                        disk.save_cache(&s.cache);
+                                        s.offline_msg = None;
+                                    }
+                                }
+                                Err(e) => {
+                                    if let Ok(mut s) = shared.lock() {
+                                        s.offline_msg = Some(format!("Undo: {}", e));
+                                    }
+                                }
+                            }
+                            ctx.request_repaint();
+                        });
                     }
                     ui.add(
                         egui::TextEdit::singleline(&mut self.search)

@@ -364,6 +364,8 @@ test "stats track completions and export emits json and markdown" {
 
         let st = server.get("/api/stats").json<StatsSummary>()?
         assert st.total_completed == 1
+        assert st.completed_today == 1
+        assert st.current_streak_days == 1
         assert st.recent_completions.len() == 1u64
         assert st.recent_completions[0].content == "Ship Sprint 1"
 

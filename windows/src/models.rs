@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-pub const APP_VERSION: &str = "0.3.0";
+pub const APP_VERSION: &str = "0.4.0";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
@@ -67,6 +67,10 @@ pub struct TaskItem {
     #[serde(default)]
     pub due_date: String,
     #[serde(default)]
+    pub due_time: String,
+    #[serde(default)]
+    pub duration_mins: i64,
+    #[serde(default)]
     pub due_string: String,
     #[serde(default)]
     pub is_recurring: bool,
@@ -106,6 +110,8 @@ pub struct CommentItem {
 pub struct SyncSnapshot {
     #[serde(default)]
     pub today: String,
+    #[serde(default)]
+    pub sync_rev: i64,
     #[serde(default)]
     pub projects: Vec<ProjectItem>,
     #[serde(default)]
