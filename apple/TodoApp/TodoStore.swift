@@ -20,13 +20,28 @@ final class TodoStore: ObservableObject {
         didSet {
             UserDefaults.standard.set(serverURL, forKey: "todo_server_url")
             api.baseURL = serverURL
+            if oldValue != serverURL {
+                clearOfflineStateForIdentityChange()
+            }
         }
     }
     @Published var apiKey: String {
         didSet {
             UserDefaults.standard.set(apiKey, forKey: "todo_api_key")
             api.apiKey = apiKey
+            if oldValue != apiKey {
+                clearOfflineStateForIdentityChange()
+            }
         }
+    }
+
+    private func clearOfflineStateForIdentityChange() {
+        pendingOps.removeAll()
+        pendingCount = 0
+        projects = []
+        labels = []
+        tasks = []
+        persistCache()
     }
 
     private let offlineStore = OfflineStore()
@@ -173,7 +188,7 @@ final class TodoStore: ObservableObject {
                         _ = try await api.executeRaw(method: op.method, path: op.path, bodyJson: op.bodyJson)
                         pendingOps.removeFirst()
                         persistCache()
-                    } catch ApiError.httpStatus(404, _) {
+                    } catch ApiError.httpStatus(let code, _) where code == 401 || code == 403 || code == 404 {
                         pendingOps.removeFirst()
                         persistCache()
                     }
@@ -359,6 +374,9 @@ final class TodoStore: ObservableObject {
         persistCache()
         do {
             _ = try await api.executeRaw(method: "DELETE", path: "/api/tasks/\(task.id)", bodyJson: "")
+            await syncNow()
+        } catch ApiError.httpStatus(let code, _) where code == 401 || code == 403 {
+            statusMessage = "Delete denied (HTTP \(code))"
             await syncNow()
         } catch {
             pendingOps.append(

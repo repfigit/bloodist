@@ -99,13 +99,7 @@ impl ApiClient {
         FStatus: FnMut(bool),
         FSync: FnMut(),
     {
-        let k = cfg.api_key.trim();
-        let path = if k.is_empty() {
-            "/api/events".to_string()
-        } else {
-            format!("/api/events?token={}", k)
-        };
-        let u = Self::url(cfg, &path);
+        let u = Self::url(cfg, "/api/events");
         let req = Self::apply_auth(self.sse_agent.get(&u), cfg);
         match req.call() {
             Ok(resp) => {

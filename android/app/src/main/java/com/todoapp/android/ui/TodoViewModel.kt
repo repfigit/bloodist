@@ -199,9 +199,9 @@ class TodoViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun saveSettings(url: String, key: String, onTested: (String) -> Unit) {
-        repo.saveSettings(url, key)
-        reconnectSse()
         viewModelScope.launch {
+            repo.saveSettings(url, key)
+            reconnectSse()
             repo.testConnection()
                 .onSuccess { h ->
                     onTested("Connected (${h.app} · ${h.db})")

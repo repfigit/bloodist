@@ -120,13 +120,13 @@ priv fn query_param(req: http.Request, key: str) -> str {
     ""
 }
 
-priv fn check_auth(req: http.Request) -> AuthScope needs { ApiAuth } fails { AppError } {
+priv fn check_auth(req: http.Request, allow_query_token: bool) -> AuthScope needs { ApiAuth } fails { AppError } {
     let full = ApiAuth.required_token()
     let agent = ApiAuth.agent_token()
     let ro = ApiAuth.readonly_token()
     let supplied = match req.bearer() {
         .Some(tok) => tok
-        .None => query_param(req, "token")
+        .None => if allow_query_token { query_param(req, "token") } else { "" }
     }
     if !supplied.is_empty() {
         if !full.is_empty() && constant_time_eq(supplied, full) {
@@ -149,15 +149,25 @@ priv fn check_auth(req: http.Request) -> AuthScope needs { ApiAuth } fails { App
 }
 
 priv fn request_actor(req: http.Request, scope: AuthScope) -> str {
-    if req.header("x-bloodist-actor") is .Some(hdr) {
-        let trimmed = hdr.trim()
-        if !trimmed.is_empty() && trimmed.len() <= 64u64 {
-            return trimmed
+    let custom = match req.header("x-bloodist-actor") {
+        .Some(hdr) => {
+            let trimmed = hdr.trim()
+            if !trimmed.is_empty() && trimmed.len() <= 64u64 { trimmed } else { "" }
         }
+        .None => ""
     }
     match scope {
-        .Agent => "agent"
-        .Full | .ReadOnly => "user"
+        .Agent => {
+            if custom.is_empty() || std.text.ascii_lower_str(custom) == "user" {
+                "agent"
+            } else if custom.starts_with("agent:") {
+                custom
+            } else {
+                "agent:$custom"
+            }
+        }
+        .ReadOnly => "readonly"
+        .Full => if custom.is_empty() { "user" } else { custom }
     }
 }
 
@@ -194,7 +204,7 @@ priv fn parse_optional_i64(raw: str) -> Option<i64> {
 
 priv fn handle_api(req: http.Request) -> http.Response needs { TodoStore, http.SseHub, http.Client, ApiAuth, std.sys.Clock } {
     let scope = try {
-        check_auth(req)?
+        check_auth(req, false)?
     } catch {
         e => return app_error_response(e)
     }
@@ -225,6 +235,9 @@ priv fn handle_api(req: http.Request) -> http.Response needs { TodoStore, http.S
             }
         }
         ROUTE_UNDO => {
+            if !(scope is .Full) {
+                return http.Response.error_json(403u16, "forbidden", "undo requires full-access token")
+            }
             try {
                 let res = TodoStore.undo_last(actor)?
                 broadcast_sync("undo", res.entity_id)
@@ -373,6 +386,7 @@ priv fn handle_api(req: http.Request) -> http.Response needs { TodoStore, http.S
             }
             try {
                 let p = TodoStore.create_project(input)?
+                if actor != "user" { TodoStore.tag_latest_activity(actor)? }
                 broadcast_sync("project_created", p.id)
                 http.Response.json<ProjectView>(201u16, p)
             } catch {
@@ -386,6 +400,7 @@ priv fn handle_api(req: http.Request) -> http.Response needs { TodoStore, http.S
             try {
                 let id = parse_id_param(req)?
                 let p = TodoStore.update_project(id, input)?
+                if actor != "user" { TodoStore.tag_latest_activity(actor)? }
                 broadcast_sync("project_updated", p.id)
                 http.Response.json<ProjectView>(200u16, p)
             } catch {
@@ -396,6 +411,7 @@ priv fn handle_api(req: http.Request) -> http.Response needs { TodoStore, http.S
             try {
                 let id = parse_id_param(req)?
                 TodoStore.delete_project(id)?
+                if actor != "user" { TodoStore.tag_latest_activity(actor)? }
                 broadcast_sync("project_deleted", id)
                 http.Response.no_content()
             } catch {
@@ -416,6 +432,7 @@ priv fn handle_api(req: http.Request) -> http.Response needs { TodoStore, http.S
             }
             try {
                 let s = TodoStore.create_section(input)?
+                if actor != "user" { TodoStore.tag_latest_activity(actor)? }
                 broadcast_sync("section_created", s.id)
                 http.Response.json<Section>(201u16, s)
             } catch {
@@ -429,6 +446,7 @@ priv fn handle_api(req: http.Request) -> http.Response needs { TodoStore, http.S
             try {
                 let id = parse_id_param(req)?
                 let s = TodoStore.update_section(id, input)?
+                if actor != "user" { TodoStore.tag_latest_activity(actor)? }
                 broadcast_sync("section_updated", s.id)
                 http.Response.json<Section>(200u16, s)
             } catch {
@@ -497,6 +515,9 @@ priv fn handle_api(req: http.Request) -> http.Response needs { TodoStore, http.S
             }
         }
         ROUTE_CALENDAR_TOKEN => {
+            if !(scope is .Full) {
+                return http.Response.error_json(403u16, "forbidden", "calendar feed token requires full-access token")
+            }
             try {
                 http.Response.json<CalendarTokenInfo>(200u16, TodoStore.calendar_token()?)
                     .with_header("Cache-Control", "no-store")
@@ -505,6 +526,9 @@ priv fn handle_api(req: http.Request) -> http.Response needs { TodoStore, http.S
             }
         }
         ROUTE_CALENDAR_ROTATE => {
+            if !(scope is .Full) {
+                return http.Response.error_json(403u16, "forbidden", "calendar token rotation requires full-access token")
+            }
             try {
                 http.Response.json<CalendarTokenInfo>(200u16, TodoStore.rotate_calendar_token()?)
                     .with_header("Cache-Control", "no-store")
@@ -525,6 +549,7 @@ priv fn handle_api(req: http.Request) -> http.Response needs { TodoStore, http.S
             }
             try {
                 let l = TodoStore.create_label(input)?
+                if actor != "user" { TodoStore.tag_latest_activity(actor)? }
                 broadcast_sync("label_created", l.id)
                 http.Response.json<Label>(201u16, l)
             } catch {
@@ -538,6 +563,7 @@ priv fn handle_api(req: http.Request) -> http.Response needs { TodoStore, http.S
             try {
                 let id = parse_id_param(req)?
                 let l = TodoStore.update_label(id, input)?
+                if actor != "user" { TodoStore.tag_latest_activity(actor)? }
                 broadcast_sync("label_updated", l.id)
                 http.Response.json<Label>(200u16, l)
             } catch {
@@ -548,6 +574,7 @@ priv fn handle_api(req: http.Request) -> http.Response needs { TodoStore, http.S
             try {
                 let id = parse_id_param(req)?
                 TodoStore.delete_label(id)?
+                if actor != "user" { TodoStore.tag_latest_activity(actor)? }
                 broadcast_sync("label_deleted", id)
                 http.Response.no_content()
             } catch {
@@ -716,6 +743,36 @@ priv fn handle_download_file(path: str, content_type: str, disposition: str) -> 
     }
 }
 
+priv fn file_sha256_hex(path: str) -> Option<str> needs { std.sys.Fs } {
+    if path.is_empty() {
+        return .None
+    }
+    try {
+        let bytes = std.sys.Fs.read(path)?
+        .Some(std.enc.hex_32(std.crypto.sha256(bytes.view_of())))
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+}
+
+priv fn text_with_url_sha256_hex(path: str, public_url: str) -> Option<str> needs { std.sys.Fs } {
+    if path.is_empty() {
+        return .None
+    }
+    try {
+        let text = std.sys.Fs.read_text(path)?
+        let rendered = if public_url.is_empty() {
+            text
+        } else {
+            text.replace("http://127.0.0.1:8095", public_url)
+        }
+        let bytes = std.bytes.of_str(rendered)
+        .Some(std.enc.hex_32(std.crypto.sha256(bytes.view_of())))
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => .None
+    }
+}
+
 priv fn handle_download_text_with_url(path: str, content_type: str, public_url: str) -> http.Response needs { std.sys.Fs } {
     if path.is_empty() {
         return http.Response.error_json(404u16, "not_found", "file not configured")
@@ -871,7 +928,7 @@ pub layer TodoExchange(apk_path: str, linux_dir: str, apple_dir: str, windows_di
         }
         if req.route_id() == ROUTE_MCP {
             let scope = try {
-                check_auth(req)?
+                check_auth(req, false)?
             } catch {
                 e => return .Reply(app_error_response(e))
             }
@@ -880,6 +937,9 @@ pub layer TodoExchange(apk_path: str, linux_dir: str, apple_dir: str, windows_di
         }
         if req.route_id() == ROUTE_APP_VERSION {
             let has_apk = !apk_path.is_empty() && (std.sys.Fs.exists(apk_path) ?? false)
+            let linux_p = if linux_dir.is_empty() { "" } else { "$linux_dir/todo_gtk.py" }
+            let macos_p = if apple_dir.is_empty() { "" } else { "$apple_dir/dist/Todo-macos.zip" }
+            let win_p = if windows_dir.is_empty() { "" } else { "$windows_dir/dist/Todo.exe" }
             return .Reply(
                 http.Response.json<AppVersionInfo>(
                     200u16,
@@ -888,15 +948,19 @@ pub layer TodoExchange(apk_path: str, linux_dir: str, apple_dir: str, windows_di
                         version_name: ANDROID_VERSION_NAME,
                         apk_available: has_apk,
                         apk_url: "/download/todo-app.apk",
+                        apk_sha256: file_sha256_hex(apk_path) ?? "",
                         linux_version: LINUX_VERSION_NAME,
                         linux_url: "/download/linux/todo_gtk.py",
                         linux_install_url: "/download/linux/install.sh",
+                        linux_sha256: text_with_url_sha256_hex(linux_p, public_url) ?? "",
                         macos_version: MACOS_VERSION_NAME,
                         macos_url: "/download/macos/Todo.zip",
                         macos_install_url: "/download/macos/install.sh",
+                        macos_sha256: file_sha256_hex(macos_p) ?? "",
                         windows_version: WINDOWS_VERSION_NAME,
                         windows_url: "/download/windows/Todo.exe",
                         windows_install_url: "/download/windows/install.ps1",
+                        windows_sha256: file_sha256_hex(win_p) ?? "",
                     },
                 ),
             )
@@ -937,7 +1001,7 @@ pub layer TodoExchange(apk_path: str, linux_dir: str, apple_dir: str, windows_di
         }
         if req.route_id() == ROUTE_EVENTS {
             let _ = try {
-                check_auth(req)?
+                check_auth(req, true)?
             } catch {
                 e => return .Reply(app_error_response(e))
             }

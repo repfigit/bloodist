@@ -18,9 +18,12 @@ class SyncWorker(
 
     override suspend fun doWork(): Result {
         val repo = TodoRepository(applicationContext)
-        return repo.sync().fold(
+        return repo.sync(fromWorker = true).fold(
             onSuccess = { Result.success() },
-            onFailure = { Result.retry() },
+            onFailure = { err ->
+                if (err is kotlinx.coroutines.CancellationException) throw err
+                Result.retry()
+            },
         )
     }
 
@@ -37,7 +40,7 @@ class SyncWorker(
                 .build()
             WorkManager.getInstance(context.applicationContext).enqueueUniqueWork(
                 WORK_NAME,
-                ExistingWorkPolicy.REPLACE,
+                ExistingWorkPolicy.KEEP,
                 req,
             )
         }

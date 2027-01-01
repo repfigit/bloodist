@@ -1081,11 +1081,15 @@ CREATE INDEX IF NOT EXISTS idx_completions_at ON task_completions(completed_at);
         let name = validate_required_text("label name", input.name, 64u64)?
         let color = if input.color.trim().is_empty() { "charcoal" } else { input.color.trim() }
         let fav: i64 = if input.is_favorite { 1 } else { 0 }
-        let rows = try {
-            let _ = sql.exec(
+        let inserted = try {
+            sql.exec(
                 "INSERT OR IGNORE INTO labels(name, color, is_favorite, external_id) VALUES(?, ?, ?, '')",
                 [sql.text(name), sql.text(color), sql.int(fav)],
             )?
+        } catch {
+            e => fail storage_err(e)
+        }
+        let rows = try {
             sql.query_as<Label>(
                 "SELECT id, name, color, is_favorite, external_id FROM labels WHERE name = ?",
                 [sql.text(name)],
@@ -1097,20 +1101,22 @@ CREATE INDEX IF NOT EXISTS idx_completions_at ON task_completions(completed_at);
             fail .Storage { message: "failed to load label" }
         }
         let created = rows[0].clone()
-        let rev = bump_sync_rev()?
-        record_activity(
-            ActivityRecord {
-                rev,
-                actor: "user",
-                entity: "label",
-                entity_id: created.id,
-                action: "label_created",
-                summary: "Created label @${created.name}",
-                before_json: "",
-                after_json: std.json.encode<Label>(created),
-                ts: now_ms(),
-            },
-        )?
+        if inserted > 0 {
+            let rev = bump_sync_rev()?
+            record_activity(
+                ActivityRecord {
+                    rev,
+                    actor: "user",
+                    entity: "label",
+                    entity_id: created.id,
+                    action: "label_created",
+                    summary: "Created label @${created.name}",
+                    before_json: "",
+                    after_json: std.json.encode<Label>(created),
+                    ts: now_ms(),
+                },
+            )?
+        }
         created
     }
 

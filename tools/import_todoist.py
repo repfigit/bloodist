@@ -10,18 +10,35 @@ import argparse
 import json
 import os
 import sys
+import urllib.error
+import urllib.parse
 import urllib.request
+
+
+def _safe_opener() -> urllib.request.OpenerDirector:
+    class _SafeRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            old_p = urllib.parse.urlparse(req.full_url)
+            new_p = urllib.parse.urlparse(newurl)
+            if old_p.scheme == "https" and new_p.scheme != "https":
+                raise urllib.error.HTTPError(newurl, code, "Blocked HTTPS-to-HTTP redirect", headers, fp)
+            new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+            if new_req is not None and (old_p.scheme, old_p.netloc) != (new_p.scheme, new_p.netloc):
+                new_req.remove_header("Authorization")
+            return new_req
+    return urllib.request.build_opener(_SafeRedirect())
 
 
 def fetch_todoist_all(token: str, path: str) -> list:
     items = []
     cursor = None
+    opener = _safe_opener()
     while True:
         url = f"https://api.todoist.com/api/v1/{path}"
         if cursor:
             url += ("&" if "?" in url else "?") + f"cursor={cursor}"
         req = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}"})
-        with urllib.request.urlopen(req, timeout=30) as resp:
+        with opener.open(req, timeout=30) as resp:
             data = json.loads(resp.read().decode("utf-8"))
         if isinstance(data, dict) and "results" in data:
             items.extend(data["results"])
@@ -114,7 +131,7 @@ def main() -> int:
 
     url = args.server.rstrip("/") + "/api/import/todoist"
     req = urllib.request.Request(url, data=body, headers=headers, method="POST")
-    with urllib.request.urlopen(req, timeout=30) as resp:
+    with _safe_opener().open(req, timeout=30) as resp:
         result = json.loads(resp.read().decode("utf-8"))
     print("Import complete:", json.dumps(result))
     return 0

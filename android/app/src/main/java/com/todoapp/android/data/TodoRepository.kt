@@ -29,18 +29,33 @@ class TodoRepository(context: Context) {
     fun apiKey(): String =
         prefs.getString("api_key", "") ?: ""
 
-    fun saveSettings(url: String, key: String) {
+    suspend fun saveSettings(url: String, key: String) {
+        val newUrl = url.trim().trimEnd('/')
+        val newKey = key.trim()
+        val changed = newUrl != serverUrl() || newKey != apiKey()
         prefs.edit()
-            .putString("server_url", url.trim().trimEnd('/'))
-            .putString("api_key", key.trim())
+            .putString("server_url", newUrl)
+            .putString("api_key", newKey)
             .apply()
+        if (changed) {
+            // Clear pending outbox & cached snapshot on server/credential identity change
+            for (op in dao.getPendingOps()) {
+                dao.removeOp(op.opId)
+            }
+            dao.replaceSnapshot(emptyList(), emptyList(), emptyList())
+        }
     }
 
     suspend fun testConnection(): Result<HealthDto> = runCatching { api.health() }
 
     suspend fun checkAppVersion(): Result<AppVersionDto> = runCatching { api.appVersion() }
 
-    suspend fun sync(): Result<String> = syncMutex.withLock {
+    private fun isTerminalAuthError(e: Throwable): Boolean {
+        val msg = e.message ?: return false
+        return msg.contains("HTTP 401") || msg.contains("HTTP 403")
+    }
+
+    suspend fun sync(fromWorker: Boolean = false): Result<String> = syncMutex.withLock {
         runCatching {
             // 1. Replay every queued offline mutation in strict FIFO order
             val pending = dao.getPendingOps()
@@ -48,12 +63,16 @@ class TodoRepository(context: Context) {
                 try {
                     api.executeRaw(op.method, op.path, op.bodyJson)
                     dao.removeOp(op.opId)
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
                 } catch (e: Exception) {
-                    // Drop 404 on DELETE/PATCH for already-deleted items so the queue never deadlocks
-                    if (e.message?.contains("HTTP 404") == true) {
+                    // Drop terminal 401/403/404 so rejected or deleted ops never deadlock or replay across scopes
+                    if (e.message?.contains("HTTP 404") == true || isTerminalAuthError(e)) {
                         dao.removeOp(op.opId)
                     } else {
-                        SyncWorker.enqueueOnConnect(appContext)
+                        if (!fromWorker) {
+                            SyncWorker.enqueueOnConnect(appContext)
+                        }
                         throw e
                     }
                 }
@@ -216,7 +235,13 @@ class TodoRepository(context: Context) {
         try {
             api.deleteTask(task.id)
             sync()
-        } catch (_: Exception) {
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (isTerminalAuthError(e)) {
+                sync()
+                throw e
+            }
             dao.enqueueOp(
                 PendingOpEntity(
                     method = "DELETE",

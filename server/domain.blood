@@ -538,15 +538,19 @@ pub struct AppVersionInfo {
     pub version_name: str
     pub apk_available: bool
     pub apk_url: str
+    pub apk_sha256: str
     pub linux_version: str
     pub linux_url: str
     pub linux_install_url: str
+    pub linux_sha256: str
     pub macos_version: str
     pub macos_url: str
     pub macos_install_url: str
+    pub macos_sha256: str
     pub windows_version: str
     pub windows_url: str
     pub windows_install_url: str
+    pub windows_sha256: str
 }
 
 pub fn row_to_task_view(r: TaskRow, move labels: Vec<str>) -> TaskView {

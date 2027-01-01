@@ -4,6 +4,7 @@ Connects to the self-hosted Blood Todo server with offline-first SQLite cache,
 FIFO mutation outbox, automatic reconnect sync, and live SSE updates.
 """
 
+import hashlib
 import json
 import os
 import sqlite3
@@ -11,6 +12,7 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import date, timedelta
 
@@ -176,9 +178,24 @@ class OfflineDB:
             )
 
 
+def _safe_http_opener() -> urllib.request.OpenerDirector:
+    class _SafeRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            old_p = urllib.parse.urlparse(req.full_url)
+            new_p = urllib.parse.urlparse(newurl)
+            if old_p.scheme == "https" and new_p.scheme != "https":
+                raise urllib.error.HTTPError(newurl, code, "Blocked HTTPS-to-HTTP redirect", headers, fp)
+            new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+            if new_req is not None and (old_p.scheme, old_p.netloc) != (new_p.scheme, new_p.netloc):
+                new_req.remove_header("Authorization")
+            return new_req
+    return urllib.request.build_opener(_SafeRedirect())
+
+
 class TodoClient:
     def __init__(self, cfg: dict):
         self.cfg = cfg
+        self._opener = _safe_http_opener()
 
     def _url(self, path: str) -> str:
         return self.cfg["server_url"].strip().rstrip("/") + path
@@ -204,13 +221,13 @@ class TodoClient:
             headers=self._headers(data is not None),
             method=method,
         )
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with self._opener.open(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8")
             return json.loads(raw) if raw.strip() else None
 
 
 def self_update_from_server(cfg: dict) -> tuple[bool, str]:
-    """Download latest todo_gtk.py from server, validate syntax, and replace in place."""
+    """Download latest todo_gtk.py from server, verify SHA-256 + syntax, and replace in place."""
     target_path = os.path.realpath(sys.argv[0])
     if not os.access(os.path.dirname(target_path), os.W_OK):
         return False, f"No write permission to {os.path.dirname(target_path)}"
@@ -222,14 +239,20 @@ def self_update_from_server(cfg: dict) -> tuple[bool, str]:
 
     remote_ver = str(info.get("linux_version") or "").strip()
     linux_url = str(info.get("linux_url") or "/download/linux/todo_gtk.py").strip()
+    expected_sha = str(info.get("linux_sha256") or "").strip().lower()
     if not remote_ver:
         return False, "Server does not publish linux_version"
 
     req = urllib.request.Request(client._url(linux_url), headers=client._headers())
-    with urllib.request.urlopen(req, timeout=20) as resp:
+    with client._opener.open(req, timeout=20) as resp:
         new_bytes = resp.read()
     if len(new_bytes) < 1000:
         return False, "Downloaded script looked truncated"
+
+    if expected_sha:
+        actual_sha = hashlib.sha256(new_bytes).hexdigest().lower()
+        if actual_sha != expected_sha:
+            return False, f"SHA-256 mismatch (expected {expected_sha[:12]}…, got {actual_sha[:12]}…)"
 
     # Validate Python syntax before swapping
     compile(new_bytes.decode("utf-8"), target_path, "exec")
@@ -975,6 +998,13 @@ class TodoWindow(Adw.ApplicationWindow):
             try:
                 self.client.request("DELETE", f"/api/tasks/{tid}")
                 self._sync_bg()
+            except urllib.error.HTTPError as he:
+                if he.code in (401, 403):
+                    GLib.idle_add(self._show_toast, f"Delete denied (HTTP {he.code})")
+                    self._sync_bg()
+                else:
+                    self.db.enqueue("DELETE", f"/api/tasks/{tid}", None)
+                    GLib.idle_add(self._render_status)
             except Exception:
                 self.db.enqueue("DELETE", f"/api/tasks/{tid}", None)
                 GLib.idle_add(self._render_status)
@@ -1589,9 +1619,22 @@ class TodoWindow(Adw.ApplicationWindow):
         win.set_content(box)
 
         def on_save(*_):
-            self.cfg["server_url"] = url_e.get_text().strip().rstrip("/")
-            self.cfg["api_key"] = key_e.get_text().strip()
+            new_url = url_e.get_text().strip().rstrip("/")
+            new_key = key_e.get_text().strip()
+            identity_changed = (
+                new_url != self.cfg.get("server_url", "").strip().rstrip("/")
+                or new_key != self.cfg.get("api_key", "").strip()
+            )
+            self.cfg["server_url"] = new_url
+            self.cfg["api_key"] = new_key
             save_config(self.cfg)
+            if identity_changed:
+                # Partition offline state on server/credential change to prevent cross-server/scope replay
+                for op_id, *_ in self.db.pending_ops():
+                    self.db.remove_op(op_id)
+                self.snap = {"today": date.today().isoformat(), "projects": [], "labels": [], "tasks": []}
+                self.db.save_snapshot(self.snap)
+                self._render_all()
             fb.set_text("Testing connection…")
 
             def w():
@@ -1629,7 +1672,7 @@ class TodoWindow(Adw.ApplicationWindow):
                         self.client.request(method, path, body_json if body_json else None)
                         self.db.remove_op(op_id)
                     except urllib.error.HTTPError as he:
-                        if he.code == 404:
+                        if he.code in (401, 403, 404):
                             self.db.remove_op(op_id)
                         else:
                             raise
@@ -1649,10 +1692,8 @@ class TodoWindow(Adw.ApplicationWindow):
     def _sse_loop(self):
         while not self._stop_event.is_set():
             try:
-                key = self.cfg.get("api_key", "").strip()
-                path = f"/api/events?token={key}" if key else "/api/events"
-                req = urllib.request.Request(self.client._url(path), headers=self.client._headers())
-                with urllib.request.urlopen(req, timeout=45) as resp:
+                req = urllib.request.Request(self.client._url("/api/events"), headers=self.client._headers())
+                with self.client._opener.open(req, timeout=45) as resp:
                     self._sse_resp = resp
                     self.sse_live = True
                     GLib.idle_add(self._render_status)

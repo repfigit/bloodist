@@ -102,9 +102,7 @@ final class ApiClient: @unchecked Sendable {
         Task {
             while !Task.isCancelled {
                 do {
-                    let key = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-                    let path = key.isEmpty ? "/api/events" : "/api/events?token=\(key)"
-                    let req = try makeRequest(method: "GET", path: path)
+                    let req = try makeRequest(method: "GET", path: "/api/events")
                     let (bytes, resp) = try await sseSession.bytes(for: req)
                     guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
                         onStatus(false)

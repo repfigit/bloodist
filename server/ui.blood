@@ -883,7 +883,7 @@ pub fn index_html() -> str {
         container.innerHTML = `<div class="kanban-board">${cols.map(col => {
           const colTasks = tasks.filter(t => (t.section_id || 0) === col.id);
           const secBtns = col.isDefault ? '' : `<div style="display:flex;gap:4px">
-            <button class="icon-btn" title="Rename section" onclick="renameSection(${col.id}, '${esc(col.name).replace(/'/g, "\\'")}')">✎</button>
+            <button class="icon-btn" title="Rename section" onclick="renameSection(${col.id})">✎</button>
             <button class="icon-btn" title="Delete section" onclick="removeSection(${col.id})">×</button>
           </div>`;
           return `<div class="kanban-col" data-section-col="${col.id}">
@@ -909,7 +909,7 @@ pub fn index_html() -> str {
         for (const s of projSections) {
           const stasks = tasks.filter(t => t.section_id === s.id);
           html += `<div class="group-header"><span>${esc(s.name)} (${stasks.length})</span><div style="display:flex;gap:6px">
-            <button class="mini-btn" onclick="renameSection(${s.id}, '${esc(s.name).replace(/'/g, "\\'")}')">Rename</button>
+            <button class="mini-btn" onclick="renameSection(${s.id})">Rename</button>
             <button class="mini-btn" style="color:#f87171" onclick="removeSection(${s.id})">Delete</button>
           </div></div><div class="task-list">${stasks.map(renderTaskCard).join('') || '<div class="hint" style="padding:6px 4px">No tasks in this section</div>'}</div>`;
         }
@@ -972,8 +972,9 @@ pub fn index_html() -> str {
       });
     }
 
-    window.renameSection = async (id, curName) => {
-      const next = prompt('Rename section:', curName);
+    window.renameSection = async (id) => {
+      const sec = (snap?.sections || []).find(s => s.id === id);
+      const next = prompt('Rename section:', sec ? sec.name : '');
       if (!next || !next.trim()) return;
       await api(`/api/sections/${id}`, { method: 'PATCH', body: JSON.stringify({ name: next.trim() }) });
       await refresh();
@@ -1171,10 +1172,16 @@ pub fn index_html() -> str {
       box.innerHTML = (snap?.labels || []).map(l => {
         const sel = cur.has(l.name);
         const col = COLOR_MAP[l.color] || '#9ca3af';
-        return `<button type="button" class="label-chip-btn ${sel ? 'selected' : ''}" onclick="toggleEditLabel('${esc(l.name)}')">
+        return `<button type="button" class="label-chip-btn ${sel ? 'selected' : ''}" data-label-id="${l.id}">
           <span class="dot-color" style="background:${col}"></span>@${esc(l.name)}
         </button>`;
       }).join('');
+      box.querySelectorAll('button[data-label-id]').forEach(btn => {
+        btn.onclick = () => {
+          const lbl = (snap?.labels || []).find(x => x.id === Number(btn.dataset.labelId));
+          if (lbl) toggleEditLabel(lbl.name);
+        };
+      });
     }
 
     window.toggleEditLabel = (name) => {
@@ -1711,10 +1718,26 @@ pub fn index_html() -> str {
     document.getElementById('activity-modal').onclick = (e) => { if (e.target.id === 'activity-modal') document.getElementById('activity-modal').classList.remove('open'); };
     document.getElementById('export-json-btn').onclick = () => downloadExport('json');
     document.getElementById('export-md-btn').onclick = () => downloadExport('md');
+    function clearSensitiveDom() {
+      snap = null;
+      activeFilterTasks = null;
+      editingTaskId = null;
+      closeAllModals();
+      for (const id of ['task-container', 'project-nav', 'label-nav', 'filter-nav', 'ed-subtasks', 'ed-comments', 'act-list', 'wh-list']) {
+        const el = document.getElementById(id);
+        if (el) el.innerHTML = '';
+      }
+      for (const id of ['c-inbox', 'c-today', 'c-upcoming', 'c-open', 'c-completed']) {
+        const el = document.getElementById(id);
+        if (el) el.textContent = '';
+      }
+    }
+
     document.getElementById('signout-btn').onclick = () => {
       localStorage.removeItem('bloodist_token');
       updateAuthUi();
       if (sseSource) { try { sseSource.close(); } catch (_) {} }
+      clearSensitiveDom();
       refresh();
     };
     document.getElementById('auth-form').addEventListener('submit', async (e) => {
@@ -1731,12 +1754,14 @@ pub fn index_html() -> str {
 
     function closeAllModals() {
       editingTaskId = null;
-      document.querySelectorAll('.modal-backdrop.open').forEach(el => el.classList.remove('open'));
+      document.querySelectorAll('.modal-backdrop.open').forEach(el => {
+        if (el.id !== 'auth-modal') el.classList.remove('open');
+      });
     }
 
     document.addEventListener('keydown', (e) => {
       if (e.key === 'Escape') {
-        const openModals = document.querySelectorAll('.modal-backdrop.open');
+        const openModals = Array.from(document.querySelectorAll('.modal-backdrop.open')).filter(el => el.id !== 'auth-modal');
         if (openModals.length > 0) {
           e.preventDefault();
           closeAllModals();

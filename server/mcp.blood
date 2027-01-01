@@ -289,7 +289,7 @@ priv fn dispatch_mcp_tool(
             }
         }
         "todo_undo" => {
-            if mcp_require_write(scope) is .Some(msg) {
+            if mcp_require_delete(scope) is .Some(msg) {
                 return tool_err(id_raw, msg)
             }
             try {

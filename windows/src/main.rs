@@ -609,6 +609,12 @@ impl TodoWindowsApp {
             let cfg = shared.lock().unwrap().config.clone();
             match api.request_raw(&cfg, "DELETE", &path, "") {
                 Ok(_) => run_sync_bg(shared, disk, api, ctx),
+                Err(e) if e.contains("HTTP 401") || e.contains("HTTP 403") => {
+                    if let Ok(mut st) = shared.lock() {
+                        st.offline_msg = Some(format!("Delete denied ({})", e));
+                    }
+                    run_sync_bg(shared, disk, api, ctx);
+                }
                 Err(_) => {
                     let mut st = shared.lock().unwrap();
                     st.cache.pending_ops.push(PendingOp {
@@ -822,7 +828,7 @@ fn run_sync_bg(
         for op in &pending {
             match api.request_raw(&cfg, &op.method, &op.path, &op.body_json) {
                 Ok(_) => completed += 1,
-                Err(e) if e.contains("HTTP 404") => completed += 1,
+                Err(e) if e.contains("HTTP 401") || e.contains("HTTP 403") || e.contains("HTTP 404") => completed += 1,
                 Err(e) => {
                     flush_err = Some(e);
                     break;
@@ -1984,13 +1990,26 @@ impl eframe::App for TodoWindowsApp {
                     ui.horizontal(|ui| {
                         if ui.button("Save & Test").clicked() {
                             let prev = self.shared.lock().unwrap().config.clone();
+                            let new_url = self.settings_url.trim().trim_end_matches('/').to_string();
+                            let new_key = self.settings_key.trim().to_string();
+                            let identity_changed = new_url != prev.server_url || new_key != prev.api_key;
                             let cfg = AppConfig {
-                                server_url: self.settings_url.trim().trim_end_matches('/').to_string(),
-                                api_key: self.settings_key.trim().to_string(),
+                                server_url: new_url,
+                                api_key: new_key,
                                 ..prev
                             };
                             self.disk.save_config(&cfg);
-                            self.shared.lock().unwrap().config = cfg.clone();
+                            {
+                                let mut st = self.shared.lock().unwrap();
+                                st.config = cfg.clone();
+                                if identity_changed {
+                                    st.cache.pending_ops.clear();
+                                    st.cache.snapshot.tasks.clear();
+                                    st.cache.snapshot.projects.clear();
+                                    st.cache.snapshot.labels.clear();
+                                    self.disk.save_cache(&st.cache);
+                                }
+                            }
                             match self.api.health(&cfg) {
                                 Ok(h) => {
                                     self.settings_feedback = format!("Connected ({} · {})", h.app, h.db);

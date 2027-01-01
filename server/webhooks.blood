@@ -18,9 +18,31 @@ priv fn extract_url_host(url: str) -> str {
     std.text.ascii_lower_str(authority[0..colon_pos].clone())
 }
 
+priv fn is_tailscale_cgnat_ipv4(host: str) -> bool {
+    let parts = host.split(".")
+    if parts.len() != 4u64 {
+        return false
+    }
+    let octs: Vec<u64> = []
+    for p in parts {
+        if p.is_empty() || p.len() > 3u64 {
+            return false
+        }
+        let n = std.num.parse_u64(p) catch {
+            std.Malformed { .. } | std.Overflow { .. } => return false
+        }
+        if n > 255u64 {
+            return false
+        }
+        octs.push(n)
+    }
+    // Tailscale CGNAT is strictly RFC 6598 100.64.0.0/10 (100.64.0.0 - 100.127.255.255)
+    octs[0] == 100u64 && octs[1] >= 64u64 && octs[1] <= 127u64
+}
+
 /// Validates webhook URL per Bloodist security policy:
 /// - `https://` is allowed for any valid host (public or tailnet).
-/// - `http://` is permitted ONLY for localhost / loopback (`127.0.0.1`, `[::1]`) or Tailscale (`100.*`, `*.ts.net`).
+/// - `http://` is permitted ONLY for localhost / loopback (`127.0.0.1`, `[::1]`) or Tailscale (`100.64.0.0/10`, `*.ts.net`).
 pub fn validate_webhook_url(raw: str) -> str fails { AppError } {
     let trimmed = raw.trim()
     if trimmed.is_empty() || trimmed.len() > 1000u64 {
@@ -38,10 +60,10 @@ pub fn validate_webhook_url(raw: str) -> str fails { AppError } {
         let is_local = host == "localhost"
             || host == "127.0.0.1"
             || host == "[::1]"
-            || host.starts_with("100.")
+            || is_tailscale_cgnat_ipv4(host)
             || host.ends_with(".ts.net")
         if !is_local {
-            fail .InvalidInput { message: "cleartext http:// webhooks are restricted to localhost or Tailscale (*.ts.net / 100.*); use https:// for external URLs" }
+            fail .InvalidInput { message: "cleartext http:// webhooks are restricted to localhost or Tailscale (*.ts.net / 100.64.0.0/10); use https:// for external URLs" }
         }
         return trimmed
     }

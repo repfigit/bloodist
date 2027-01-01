@@ -147,9 +147,7 @@ class ApiClient(
     }
 
     fun openSse(onEvent: () -> Unit, onStatus: (Boolean) -> Unit): EventSource {
-        val key = apiKeyProvider().trim()
-        val path = if (key.isNotEmpty()) "/api/events?token=$key" else "/api/events"
-        val req = Request.Builder().url(buildUrl(path)).withAuth().get().build()
+        val req = Request.Builder().url(buildUrl("/api/events")).withAuth().get().build()
         return EventSources.createFactory(sseClient).newEventSource(
             req,
             object : EventSourceListener() {
