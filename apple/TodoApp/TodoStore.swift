@@ -183,8 +183,8 @@ final class TodoStore: ObservableObject {
             let myGen = syncGen
             let curOrigin = serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
             do {
-                // 1. Flush queued offline mutations belonging to the active server origin FIFO
-                let matching = pendingOps.filter { ($0.origin ?? "").isEmpty || $0.origin == curOrigin }
+                // 1. Flush queued offline mutations strictly matching the active server origin (quarantine unknown/empty origins)
+                let matching = pendingOps.filter { !($0.origin ?? "").isEmpty && $0.origin == curOrigin }
                 for op in matching {
                     if myGen != syncGen { break }
                     do {
@@ -269,7 +269,8 @@ final class TodoStore: ObservableObject {
                     path: "/api/tasks",
                     bodyJson: body,
                     localTaskId: tempId,
-                    createdAt: nowMs
+                    createdAt: nowMs,
+                    origin: serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
                 )
             )
             persistCache()
@@ -328,7 +329,8 @@ final class TodoStore: ObservableObject {
                     path: "/api/tasks/\(task.id)",
                     bodyJson: body,
                     localTaskId: 0,
-                    createdAt: Int64(Date().timeIntervalSince1970 * 1000)
+                    createdAt: Int64(Date().timeIntervalSince1970 * 1000),
+                    origin: serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
                 )
             )
             persistCache()
@@ -369,7 +371,8 @@ final class TodoStore: ObservableObject {
                     path: "/api/tasks/\(task.id)/\(action)",
                     bodyJson: "{}",
                     localTaskId: 0,
-                    createdAt: Int64(Date().timeIntervalSince1970 * 1000)
+                    createdAt: Int64(Date().timeIntervalSince1970 * 1000),
+                    origin: serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
                 )
             )
             persistCache()
@@ -398,7 +401,8 @@ final class TodoStore: ObservableObject {
                     path: "/api/tasks/\(task.id)",
                     bodyJson: "",
                     localTaskId: 0,
-                    createdAt: Int64(Date().timeIntervalSince1970 * 1000)
+                    createdAt: Int64(Date().timeIntervalSince1970 * 1000),
+                    origin: serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
                 )
             )
             persistCache()
@@ -430,7 +434,8 @@ final class TodoStore: ObservableObject {
                     path: "/api/tasks/reorder",
                     bodyJson: body,
                     localTaskId: 0,
-                    createdAt: Int64(Date().timeIntervalSince1970 * 1000)
+                    createdAt: Int64(Date().timeIntervalSince1970 * 1000),
+                    origin: serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
                 )
             )
             persistCache()
@@ -453,7 +458,7 @@ final class TodoStore: ObservableObject {
             await syncNow()
             return created?.id ?? tempId
         } catch {
-            pendingOps.append(PendingOp(id: UUID(), method: "POST", path: "/api/projects", bodyJson: body, localTaskId: 0, createdAt: nowMs))
+            pendingOps.append(PendingOp(id: UUID(), method: "POST", path: "/api/projects", bodyJson: body, localTaskId: 0, createdAt: nowMs, origin: serverURL.trimmingCharacters(in: .whitespacesAndNewlines)))
             persistCache()
             return tempId
         }
@@ -471,7 +476,7 @@ final class TodoStore: ObservableObject {
             _ = try await api.executeRaw(method: "PATCH", path: "/api/projects/\(id)", bodyJson: body)
             await syncNow()
         } catch {
-            pendingOps.append(PendingOp(id: UUID(), method: "PATCH", path: "/api/projects/\(id)", bodyJson: body, localTaskId: 0, createdAt: Int64(Date().timeIntervalSince1970 * 1000)))
+            pendingOps.append(PendingOp(id: UUID(), method: "PATCH", path: "/api/projects/\(id)", bodyJson: body, localTaskId: 0, createdAt: Int64(Date().timeIntervalSince1970 * 1000), origin: serverURL.trimmingCharacters(in: .whitespacesAndNewlines)))
             persistCache()
         }
     }
@@ -491,8 +496,11 @@ final class TodoStore: ObservableObject {
         do {
             _ = try await api.executeRaw(method: "DELETE", path: "/api/projects/\(project.id)", bodyJson: "")
             await syncNow()
+        } catch ApiError.httpStatus(let code, _) where code == 401 || code == 403 {
+            statusMessage = "Delete denied (HTTP \(code))"
+            await syncNow()
         } catch {
-            pendingOps.append(PendingOp(id: UUID(), method: "DELETE", path: "/api/projects/\(project.id)", bodyJson: "", localTaskId: 0, createdAt: Int64(Date().timeIntervalSince1970 * 1000)))
+            pendingOps.append(PendingOp(id: UUID(), method: "DELETE", path: "/api/projects/\(project.id)", bodyJson: "", localTaskId: 0, createdAt: Int64(Date().timeIntervalSince1970 * 1000), origin: serverURL.trimmingCharacters(in: .whitespacesAndNewlines)))
             persistCache()
         }
     }
@@ -507,7 +515,7 @@ final class TodoStore: ObservableObject {
             _ = try await api.executeRaw(method: "POST", path: "/api/labels", bodyJson: body)
             await syncNow()
         } catch {
-            pendingOps.append(PendingOp(id: UUID(), method: "POST", path: "/api/labels", bodyJson: body, localTaskId: 0, createdAt: nowMs))
+            pendingOps.append(PendingOp(id: UUID(), method: "POST", path: "/api/labels", bodyJson: body, localTaskId: 0, createdAt: nowMs, origin: serverURL.trimmingCharacters(in: .whitespacesAndNewlines)))
             persistCache()
         }
     }
@@ -530,7 +538,7 @@ final class TodoStore: ObservableObject {
             _ = try await api.executeRaw(method: "PATCH", path: "/api/labels/\(id)", bodyJson: body)
             await syncNow()
         } catch {
-            pendingOps.append(PendingOp(id: UUID(), method: "PATCH", path: "/api/labels/\(id)", bodyJson: body, localTaskId: 0, createdAt: Int64(Date().timeIntervalSince1970 * 1000)))
+            pendingOps.append(PendingOp(id: UUID(), method: "PATCH", path: "/api/labels/\(id)", bodyJson: body, localTaskId: 0, createdAt: Int64(Date().timeIntervalSince1970 * 1000), origin: serverURL.trimmingCharacters(in: .whitespacesAndNewlines)))
             persistCache()
         }
     }
@@ -548,8 +556,11 @@ final class TodoStore: ObservableObject {
         do {
             _ = try await api.executeRaw(method: "DELETE", path: "/api/labels/\(label.id)", bodyJson: "")
             await syncNow()
+        } catch ApiError.httpStatus(let code, _) where code == 401 || code == 403 {
+            statusMessage = "Delete denied (HTTP \(code))"
+            await syncNow()
         } catch {
-            pendingOps.append(PendingOp(id: UUID(), method: "DELETE", path: "/api/labels/\(label.id)", bodyJson: "", localTaskId: 0, createdAt: Int64(Date().timeIntervalSince1970 * 1000)))
+            pendingOps.append(PendingOp(id: UUID(), method: "DELETE", path: "/api/labels/\(label.id)", bodyJson: "", localTaskId: 0, createdAt: Int64(Date().timeIntervalSince1970 * 1000), origin: serverURL.trimmingCharacters(in: .whitespacesAndNewlines)))
             persistCache()
         }
     }

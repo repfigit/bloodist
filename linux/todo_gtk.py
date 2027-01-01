@@ -160,7 +160,7 @@ class OfflineDB:
         with self.lock, self._conn() as con:
             if origin is not None:
                 return con.execute(
-                    "SELECT op_id, method, path, body_json, local_task_id FROM pending_ops WHERE origin = '' OR origin = ? ORDER BY op_id ASC",
+                    "SELECT op_id, method, path, body_json, local_task_id FROM pending_ops WHERE origin = ? AND origin != '' ORDER BY op_id ASC",
                     (origin,),
                 ).fetchall()
             return con.execute(
@@ -845,6 +845,13 @@ class TodoWindow(Adw.ApplicationWindow):
         save_config(self.cfg)
         self.star_box.set_visible(False)
 
+    def _current_origin(self) -> str:
+        return self.cfg.get("server_url", "").strip().rstrip("/")
+
+    def _enqueue(self, method: str, path: str, body: dict | None, local_task_id: int = 0, origin: str | None = None) -> None:
+        eff_origin = (origin if origin is not None else self._current_origin()).strip().rstrip("/")
+        self.db.enqueue(method, path, body, local_task_id=local_task_id, origin=eff_origin)
+
     def _trigger_undo(self) -> None:
         def worker():
             try:
@@ -915,11 +922,19 @@ class TodoWindow(Adw.ApplicationWindow):
         self._show_toast(f"Added \"{optimistic['content']}\" → #{pname}{due_note}")
 
         def worker():
+            origin = self._current_origin()
             try:
                 self.client.request("POST", "/api/tasks", payload)
                 self._sync_bg()
+            except urllib.error.HTTPError as he:
+                if he.code in (401, 403):
+                    GLib.idle_add(self._show_toast, f"Create denied (HTTP {he.code})")
+                    self._sync_bg()
+                else:
+                    self._enqueue("POST", "/api/tasks", payload, local_task_id=temp_id, origin=origin)
+                    GLib.idle_add(self._render_status)
             except Exception:
-                self.db.enqueue("POST", "/api/tasks", payload, local_task_id=temp_id)
+                self._enqueue("POST", "/api/tasks", payload, local_task_id=temp_id, origin=origin)
                 GLib.idle_add(self._render_status)
 
         threading.Thread(target=worker, daemon=True).start()
@@ -988,11 +1003,19 @@ class TodoWindow(Adw.ApplicationWindow):
         self._render_all()
 
         def worker():
+            origin = self._current_origin()
             try:
                 self.client.request("POST", f"/api/tasks/{tid}/{action}", {})
                 self._sync_bg()
+            except urllib.error.HTTPError as he:
+                if he.code in (401, 403):
+                    GLib.idle_add(self._show_toast, f"Action denied (HTTP {he.code})")
+                    self._sync_bg()
+                else:
+                    self._enqueue("POST", f"/api/tasks/{tid}/{action}", {}, origin=origin)
+                    GLib.idle_add(self._render_status)
             except Exception:
-                self.db.enqueue("POST", f"/api/tasks/{tid}/{action}", {})
+                self._enqueue("POST", f"/api/tasks/{tid}/{action}", {}, origin=origin)
                 GLib.idle_add(self._render_status)
 
         threading.Thread(target=worker, daemon=True).start()
@@ -1009,6 +1032,7 @@ class TodoWindow(Adw.ApplicationWindow):
         self._render_all()
 
         def worker():
+            origin = self._current_origin()
             try:
                 self.client.request("DELETE", f"/api/tasks/{tid}")
                 self._sync_bg()
@@ -1017,10 +1041,10 @@ class TodoWindow(Adw.ApplicationWindow):
                     GLib.idle_add(self._show_toast, f"Delete denied (HTTP {he.code})")
                     self._sync_bg()
                 else:
-                    self.db.enqueue("DELETE", f"/api/tasks/{tid}", None, origin=self.cfg.get("server_url", "").strip().rstrip("/"))
+                    self._enqueue("DELETE", f"/api/tasks/{tid}", None, origin=origin)
                     GLib.idle_add(self._render_status)
             except Exception:
-                self.db.enqueue("DELETE", f"/api/tasks/{tid}", None)
+                self._enqueue("DELETE", f"/api/tasks/{tid}", None, origin=origin)
                 GLib.idle_add(self._render_status)
 
         threading.Thread(target=worker, daemon=True).start()
@@ -1065,7 +1089,7 @@ class TodoWindow(Adw.ApplicationWindow):
                 self.client.request("PATCH", f"/api/tasks/{tid}", patch)
                 self._sync_bg()
             except Exception:
-                self.db.enqueue("PATCH", f"/api/tasks/{tid}", patch)
+                self._enqueue("PATCH", f"/api/tasks/{tid}", patch)
                 GLib.idle_add(self._render_status)
 
         threading.Thread(target=worker, daemon=True).start()
@@ -1325,7 +1349,7 @@ class TodoWindow(Adw.ApplicationWindow):
                     }
                     self.snap.setdefault("projects", []).append(created)
                     self.db.save_snapshot(self.snap)
-                    self.db.enqueue("POST", "/api/projects", {"name": name, "color": col})
+                    self._enqueue("POST", "/api/projects", {"name": name, "color": col})
                     GLib.idle_add(self._render_all)
                 if created and on_created:
                     GLib.idle_add(on_created, created)
@@ -1403,7 +1427,7 @@ class TodoWindow(Adw.ApplicationWindow):
                             self.client.request("PATCH", f"/api/projects/{_id}", {"name": nm, "color": col})
                             self._sync_bg()
                         except Exception:
-                            self.db.enqueue("PATCH", f"/api/projects/{_id}", {"name": nm, "color": col})
+                            self._enqueue("PATCH", f"/api/projects/{_id}", {"name": nm, "color": col})
                         GLib.idle_add(rebuild_list)
 
                     threading.Thread(target=w, daemon=True).start()
@@ -1415,8 +1439,13 @@ class TodoWindow(Adw.ApplicationWindow):
                             if self.active_nav == ("project", _id):
                                 self.active_nav = ("view", "inbox")
                             self._sync_bg()
+                        except urllib.error.HTTPError as he:
+                            if he.code in (401, 403):
+                                GLib.idle_add(self._show_toast, f"Delete denied (HTTP {he.code})")
+                            else:
+                                self._enqueue("DELETE", f"/api/projects/{_id}", None)
                         except Exception:
-                            self.db.enqueue("DELETE", f"/api/projects/{_id}", None)
+                            self._enqueue("DELETE", f"/api/projects/{_id}", None)
                         GLib.idle_add(rebuild_list)
 
                     threading.Thread(target=w, daemon=True).start()
@@ -1441,7 +1470,7 @@ class TodoWindow(Adw.ApplicationWindow):
                     self.client.request("POST", "/api/projects", {"name": nm, "color": col})
                     self._sync_bg()
                 except Exception:
-                    self.db.enqueue("POST", "/api/projects", {"name": nm, "color": col})
+                    self._enqueue("POST", "/api/projects", {"name": nm, "color": col})
                 GLib.idle_add(rebuild_list)
 
             threading.Thread(target=w, daemon=True).start()
@@ -1508,7 +1537,7 @@ class TodoWindow(Adw.ApplicationWindow):
                             self.client.request("PATCH", f"/api/labels/{_id}", {"name": nm, "color": col})
                             self._sync_bg()
                         except Exception:
-                            self.db.enqueue("PATCH", f"/api/labels/{_id}", {"name": nm, "color": col})
+                            self._enqueue("PATCH", f"/api/labels/{_id}", {"name": nm, "color": col})
                         GLib.idle_add(rebuild_list)
 
                     threading.Thread(target=w, daemon=True).start()
@@ -1518,8 +1547,13 @@ class TodoWindow(Adw.ApplicationWindow):
                         try:
                             self.client.request("DELETE", f"/api/labels/{_id}")
                             self._sync_bg()
+                        except urllib.error.HTTPError as he:
+                            if he.code in (401, 403):
+                                GLib.idle_add(self._show_toast, f"Delete denied (HTTP {he.code})")
+                            else:
+                                self._enqueue("DELETE", f"/api/labels/{_id}", None)
                         except Exception:
-                            self.db.enqueue("DELETE", f"/api/labels/{_id}", None)
+                            self._enqueue("DELETE", f"/api/labels/{_id}", None)
                         GLib.idle_add(rebuild_list)
 
                     threading.Thread(target=w, daemon=True).start()
@@ -1544,7 +1578,7 @@ class TodoWindow(Adw.ApplicationWindow):
                     self.client.request("POST", "/api/labels", {"name": nm, "color": col})
                     self._sync_bg()
                 except Exception:
-                    self.db.enqueue("POST", "/api/labels", {"name": nm, "color": col})
+                    self._enqueue("POST", "/api/labels", {"name": nm, "color": col})
                 GLib.idle_add(rebuild_list)
 
             threading.Thread(target=w, daemon=True).start()

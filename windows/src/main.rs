@@ -869,7 +869,7 @@ fn run_sync_bg(
         let mut flush_err: Option<String> = None;
         let mut completed_indices: Vec<usize> = Vec::new();
         for (idx, op) in pending.iter().enumerate() {
-            if !op.origin.is_empty() && op.origin != cur_origin {
+            if op.origin != cur_origin || cur_origin.is_empty() {
                 continue;
             }
             if shared.lock().unwrap().identity_gen != gen {

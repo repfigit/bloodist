@@ -49,6 +49,25 @@ class TodoRepository(context: Context) {
 
     suspend fun checkAppVersion(): Result<AppVersionDto> = runCatching { api.appVersion() }
 
+    private suspend fun enqueueForOrigin(
+        method: String,
+        path: String,
+        bodyJson: String,
+        localTaskId: Long = 0,
+        origin: String = serverUrl(),
+    ) {
+        dao.enqueueOp(
+            PendingOpEntity(
+                method = method,
+                path = path,
+                bodyJson = bodyJson,
+                localTaskId = localTaskId,
+                origin = origin,
+                createdAt = System.currentTimeMillis(),
+            ),
+        )
+    }
+
     private fun isTerminalAuthError(e: Throwable): Boolean {
         val msg = e.message ?: return false
         return msg.contains("HTTP 401") || msg.contains("HTTP 403")
@@ -56,9 +75,9 @@ class TodoRepository(context: Context) {
 
     suspend fun sync(fromWorker: Boolean = false): Result<String> = syncMutex.withLock {
         runCatching {
-            // 1. Replay queued offline mutations belonging to the active server origin in strict FIFO order
+            // 1. Replay queued offline mutations strictly matching the active server origin (quarantine unknown/empty origins)
             val curOrigin = serverUrl()
-            val pending = dao.getPendingOps().filter { it.origin.isEmpty() || it.origin == curOrigin }
+            val pending = dao.getPendingOps().filter { it.origin == curOrigin && curOrigin.isNotEmpty() }
             for (op in pending) {
                 try {
                     api.executeRaw(op.method, op.path, op.bodyJson)
@@ -126,6 +145,7 @@ class TodoRepository(context: Context) {
                     path = "/api/tasks",
                     bodyJson = api.json.encodeToString(input),
                     localTaskId = tempId,
+                    origin = serverUrl(),
                     createdAt = now,
                 ),
             )
@@ -182,6 +202,7 @@ class TodoRepository(context: Context) {
                     method = "PATCH",
                     path = "/api/tasks/${task.id}",
                     bodyJson = api.json.encodeToString(input),
+                    origin = serverUrl(),
                     createdAt = System.currentTimeMillis(),
                 ),
             )
@@ -284,6 +305,7 @@ class TodoRepository(context: Context) {
                     method = "POST",
                     path = "/api/projects",
                     bodyJson = api.json.encodeToString(req),
+                    origin = serverUrl(),
                     createdAt = now,
                 ),
             )
@@ -315,6 +337,7 @@ class TodoRepository(context: Context) {
                     method = "PATCH",
                     path = "/api/projects/$id",
                     bodyJson = api.json.encodeToString(req),
+                    origin = serverUrl(),
                     createdAt = System.currentTimeMillis(),
                 ),
             )
@@ -328,12 +351,17 @@ class TodoRepository(context: Context) {
         try {
             api.deleteProject(id)
             sync()
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            if (isTerminalAuthError(e)) {
+                sync()
+                throw e
+            }
             dao.enqueueOp(
                 PendingOpEntity(
                     method = "DELETE",
                     path = "/api/projects/$id",
                     bodyJson = "",
+                    origin = serverUrl(),
                     createdAt = System.currentTimeMillis(),
                 ),
             )
@@ -354,6 +382,7 @@ class TodoRepository(context: Context) {
                     method = "POST",
                     path = "/api/labels",
                     bodyJson = api.json.encodeToString(req),
+                    origin = serverUrl(),
                     createdAt = now,
                 ),
             )
@@ -374,6 +403,7 @@ class TodoRepository(context: Context) {
                     method = "PATCH",
                     path = "/api/labels/$id",
                     bodyJson = api.json.encodeToString(req),
+                    origin = serverUrl(),
                     createdAt = System.currentTimeMillis(),
                 ),
             )
@@ -393,6 +423,7 @@ class TodoRepository(context: Context) {
                     method = "DELETE",
                     path = "/api/labels/$id",
                     bodyJson = "",
+                    origin = serverUrl(),
                     createdAt = System.currentTimeMillis(),
                 ),
             )
