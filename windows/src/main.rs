@@ -63,6 +63,8 @@ struct TaskEditor {
     project_id: i64,
     priority: i64,
     due_date: String,
+    due_time: String,
+    duration_mins: String,
     deadline: String,
     recurrence_preset: String,
     recurrence: String,
@@ -355,6 +357,8 @@ impl TodoWindowsApp {
             project_id: proj_id,
             priority: 1,
             due_date: due,
+            due_time: String::new(),
+            duration_mins: String::new(),
             deadline: String::new(),
             recurrence_preset: String::new(),
             recurrence: String::new(),
@@ -399,6 +403,8 @@ impl TodoWindowsApp {
             project_id: task.project_id,
             priority: task.priority,
             due_date: task.due_date.clone(),
+            due_time: task.due_time.clone(),
+            duration_mins: if task.duration_mins > 0 { task.duration_mins.to_string() } else { String::new() },
             deadline: task.deadline.clone(),
             recurrence_preset: preset,
             recurrence: r,
@@ -1614,7 +1620,9 @@ impl eframe::App for TodoWindowsApp {
                         ui.add_space(8.0);
                         ui.label("Due Date");
                         ui.horizontal(|ui| {
-                            ui.add(egui::TextEdit::singleline(&mut ed.due_date).hint_text("YYYY-MM-DD").desired_width(120.0));
+                            ui.add(egui::TextEdit::singleline(&mut ed.due_date).hint_text("YYYY-MM-DD").desired_width(110.0));
+                            ui.add(egui::TextEdit::singleline(&mut ed.due_time).hint_text("HH:MM").desired_width(64.0));
+                            ui.add(egui::TextEdit::singleline(&mut ed.duration_mins).hint_text("Mins").desired_width(52.0));
                             if ui.button("📅").on_hover_text("Calendar picker").clicked() {
                                 ed.cal_target = if ed.cal_target == Some(CalTarget::Due) {
                                     None
@@ -1804,6 +1812,8 @@ impl eframe::App for TodoWindowsApp {
                                                 "project_id": ed.project_id,
                                                 "priority": ed.priority,
                                                 "due_date": ed.due_date.trim(),
+                                                "due_time": ed.due_time.trim(),
+                                                "duration_mins": ed.duration_mins.trim().parse::<i64>().unwrap_or(0),
                                                 "deadline": ed.deadline.trim(),
                                                 "due_string": rec,
                                                 "is_recurring": !rec.is_empty(),
@@ -1824,6 +1834,14 @@ impl eframe::App for TodoWindowsApp {
                                         }
                                         if !ed.due_date.trim().is_empty() {
                                             p["due_date"] = json!(ed.due_date.trim());
+                                        }
+                                        if !ed.due_time.trim().is_empty() {
+                                            p["due_time"] = json!(ed.due_time.trim());
+                                        }
+                                        if let Ok(dm) = ed.duration_mins.trim().parse::<i64>() {
+                                            if dm > 0 {
+                                                p["duration_mins"] = json!(dm);
+                                            }
                                         }
                                         if !rec.is_empty() {
                                             p["due_string"] = json!(rec);
@@ -2077,6 +2095,21 @@ impl eframe::App for TodoWindowsApp {
                             }
                         }
                     });
+                    if ui.button("Copy Calendar .ics Feed URL").clicked() {
+                        let cfg = self.shared.lock().unwrap().config.clone();
+                        match self.api.request_raw(&cfg, "GET", "/api/calendar/token", "") {
+                            Ok(raw) => {
+                                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                                    if let Some(u) = v["url"].as_str() {
+                                        let full = format!("{}{}", cfg.server_url.trim().trim_end_matches('/'), u);
+                                        ctx.copy_text(full.clone());
+                                        self.settings_feedback = format!("Copied: {}", full);
+                                    }
+                                }
+                            }
+                            Err(e) => self.settings_feedback = format!("Calendar feed error: {}", e),
+                        }
+                    }
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
                         if ui.button("Save & Test").clicked() {

@@ -24,7 +24,7 @@ from gi.repository import Adw, Gdk, Gio, GLib, Gtk  # noqa: E402
 
 
 APP_ID = "com.todoapp.linux"
-APP_VERSION = "0.4.4"
+APP_VERSION = "0.5.0"
 REPO_URL = "https://github.com/repfigit/bloodist"
 STAR_PROMPT_PERIOD_SECS = 14 * 24 * 60 * 60
 CONFIG_DIR = os.path.expanduser("~/.config/todo-app")
@@ -290,6 +290,8 @@ class TodoWindow(Adw.ApplicationWindow):
         self.client = TodoClient(self.cfg)
         self.snap = self.db.load_snapshot()
         self.active_nav = ("view", "today")
+        self._briefing = None
+        self._filter_tasks = None
         self.search_query = ""
         self.sse_live = False
         self.status_text = ""
@@ -626,6 +628,7 @@ class TodoWindow(Adw.ApplicationWindow):
         today_n = sum(1 for t in open_top if t.get("due_date") and t["due_date"] <= today)
         upcoming_n = sum(1 for t in open_top if t.get("due_date") and t["due_date"] >= today)
 
+        self.sidebar_content.append(self._make_nav_button("Briefing", 0, ("view", "briefing")))
         self.sidebar_content.append(self._make_nav_button("Inbox", inbox_n, ("view", "inbox")))
         self.sidebar_content.append(self._make_nav_button("Today", today_n, ("view", "today"), warn=overdue_n > 0))
         self.sidebar_content.append(self._make_nav_button("Upcoming", upcoming_n, ("view", "upcoming")))
@@ -674,11 +677,29 @@ class TodoWindow(Adw.ApplicationWindow):
             cnt = sum(1 for t in open_top if any(x.lower() == lname.lower() for x in (t.get("labels") or [])))
             self.sidebar_content.append(self._make_nav_button(f"@{lname}", cnt, ("label", lname)))
 
+        # Saved Filters section
+        f_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        f_hdr.set_margin_top(14)
+        f_lbl = Gtk.Label(label="FILTERS", xalign=0, hexpand=True)
+        f_lbl.add_css_class("caption-heading")
+        f_lbl.add_css_class("muted-text")
+        f_add = Gtk.Button(icon_name="list-add-symbolic", tooltip_text="New saved filter")
+        f_add.add_css_class("flat")
+        f_add.connect("clicked", lambda *_: self._open_new_filter_dialog())
+        f_hdr.append(f_lbl)
+        f_hdr.append(f_add)
+        self.sidebar_content.append(f_hdr)
+
+        for flt in self.snap.get("filters", []):
+            fid = int(flt["id"])
+            self.sidebar_content.append(self._make_nav_button(f"⚡ {flt['name']}", 0, ("filter", fid)))
+
     def _render_tasks(self):
         self._clear_box(self.tasks_box)
         kind, val = self.active_nav
         if kind == "view":
             titles = {
+                "briefing": "Daily Briefing",
                 "inbox": "Inbox",
                 "today": "Today",
                 "upcoming": "Upcoming",
@@ -690,8 +711,81 @@ class TodoWindow(Adw.ApplicationWindow):
             self.main_title.set_text(self._project_name(int(val)) or "Project")
         elif kind == "label":
             self.main_title.set_text(f"@{val}")
+        elif kind == "filter":
+            flt = next((f for f in self.snap.get("filters", []) if int(f["id"]) == int(val)), None)
+            self.main_title.set_text(f"Filter: {flt['name']}" if flt else "Filter")
+
+        if kind == "view" and val == "briefing":
+            br = self._briefing
+            if not br:
+                lbl = Gtk.Label(label="Loading daily briefing…")
+                lbl.add_css_class("muted-text")
+                lbl.set_margin_top(36)
+                self.tasks_box.append(lbl)
+                self._fetch_briefing_bg()
+                return
+            st = br.get("stats") or {}
+            stats_lbl = Gtk.Label(
+                label=f"Done today: {st.get('completed_today', 0)}  ·  7d: {st.get('completed_7d', 0)}  ·  Streak: {st.get('current_streak_days', 0)}d  ·  Overdue: {len(br.get('overdue') or [])}",
+                xalign=0,
+            )
+            stats_lbl.add_css_class("today-text")
+            stats_lbl.set_margin_bottom(8)
+            self.tasks_box.append(stats_lbl)
+            for heading, items, cls in [
+                (f"Due Today · {br.get('today', '')}", br.get("due_today") or [], "today-text"),
+                ("Overdue", br.get("overdue") or [], "overdue-text"),
+                ("Upcoming (7 Days)", br.get("upcoming_7d") or [], "muted-text"),
+                ("Inbox Triage (No Date)", br.get("inbox_triage") or [], "muted-text"),
+            ]:
+                if items:
+                    hl = Gtk.Label(label=f"{heading} ({len(items)})", xalign=0)
+                    hl.add_css_class(cls)
+                    hl.set_margin_top(10)
+                    self.tasks_box.append(hl)
+                    for t in items:
+                        self.tasks_box.append(self._make_task_card(t))
+            return
+
+        if kind == "filter":
+            tasks = self._filter_tasks if self._filter_tasks is not None else []
+            if self._filter_tasks is None:
+                self._fetch_filter_bg(int(val))
+            if not tasks:
+                empty = Gtk.Label(label="No tasks match this filter.")
+                empty.add_css_class("muted-text")
+                empty.set_margin_top(48)
+                self.tasks_box.append(empty)
+                return
+            for t in tasks:
+                if int(t.get("parent_id", 0)) == 0:
+                    self.tasks_box.append(self._make_task_card(t))
+            return
 
         tasks = self._filtered_tasks()
+        if kind == "project":
+            secs = [s for s in self.snap.get("sections", []) if int(s.get("project_id", 0)) == int(val)]
+            sec_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            sec_bar.set_margin_bottom(6)
+            add_sec_btn = Gtk.Button(label="+ Add Section")
+            add_sec_btn.add_css_class("flat")
+            add_sec_btn.connect("clicked", lambda *_, pid=int(val): self._open_new_section_dialog(pid))
+            sec_bar.append(add_sec_btn)
+            self.tasks_box.append(sec_bar)
+            if secs:
+                unsec = [t for t in tasks if int(t.get("section_id", 0)) == 0]
+                for t in unsec:
+                    self.tasks_box.append(self._make_task_card(t))
+                for s in secs:
+                    sid = int(s["id"])
+                    stasks = [t for t in tasks if int(t.get("section_id", 0)) == sid]
+                    hl = Gtk.Label(label=f"{s['name']} ({len(stasks)})", xalign=0)
+                    hl.add_css_class("muted-text")
+                    hl.set_margin_top(12)
+                    self.tasks_box.append(hl)
+                    for t in stasks:
+                        self.tasks_box.append(self._make_task_card(t))
+                return
         if not tasks:
             empty = Gtk.Label(label="All clear here. Add a task above!")
             empty.add_css_class("muted-text")
@@ -828,7 +922,101 @@ class TodoWindow(Adw.ApplicationWindow):
 
     def _select_nav(self, target: tuple):
         self.active_nav = target
+        if target == ("view", "briefing"):
+            self._briefing = None
+        elif target[0] == "filter":
+            self._filter_tasks = None
         self._render_all()
+
+    def _fetch_briefing_bg(self):
+        def worker():
+            try:
+                br = self.client.request("GET", "/api/briefing")
+                if isinstance(br, dict):
+                    self._briefing = br
+                    GLib.idle_add(self._render_tasks)
+            except Exception as e:
+                GLib.idle_add(self._show_toast, f"Briefing failed: {e}")
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _fetch_filter_bg(self, fid: int):
+        flt = next((f for f in self.snap.get("filters", []) if int(f["id"]) == fid), None)
+        if not flt:
+            return
+        q = urllib.parse.urlencode({"q": flt["query"]})
+        def worker():
+            try:
+                res = self.client.request("GET", f"/api/tasks/filter?{q}")
+                if isinstance(res, list):
+                    self._filter_tasks = res
+                    GLib.idle_add(self._render_tasks)
+            except Exception as e:
+                GLib.idle_add(self._show_toast, f"Filter failed: {e}")
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _open_new_filter_dialog(self):
+        win = Adw.Window(transient_for=self, modal=True, title="New Saved Filter")
+        self._bind_escape_close(win)
+        win.set_default_size(420, 230)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        hdr = Adw.HeaderBar()
+        save_btn = Gtk.Button(label="Create")
+        save_btn.add_css_class("accent-btn")
+        hdr.pack_end(save_btn)
+        box.append(hdr)
+        form = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        form.set_margin_top(14); form.set_margin_bottom(16); form.set_margin_start(16); form.set_margin_end(16)
+        e_name = Gtk.Entry(placeholder_text="Filter name (e.g. Urgent Today)")
+        e_query = Gtk.Entry(placeholder_text="Query (e.g. (today | overdue) & p1)")
+        form.append(Gtk.Label(label="Name", xalign=0)); form.append(e_name)
+        form.append(Gtk.Label(label="Filter DSL Query", xalign=0)); form.append(e_query)
+        box.append(form)
+        win.set_content(box)
+        def on_create(*_):
+            nm, q = e_name.get_text().strip(), e_query.get_text().strip()
+            if not nm or not q:
+                return
+            def w():
+                try:
+                    self.client.request("POST", "/api/filters", {"name": nm, "query": q, "color": "blue"})
+                    self._sync_bg()
+                except Exception as e:
+                    GLib.idle_add(self._show_toast, f"Filter error: {e}")
+            threading.Thread(target=w, daemon=True).start()
+            win.close()
+        save_btn.connect("clicked", on_create)
+        win.present()
+
+    def _open_new_section_dialog(self, project_id: int):
+        win = Adw.Window(transient_for=self, modal=True, title="New Section")
+        self._bind_escape_close(win)
+        win.set_default_size(360, 170)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        hdr = Adw.HeaderBar()
+        save_btn = Gtk.Button(label="Create")
+        save_btn.add_css_class("accent-btn")
+        hdr.pack_end(save_btn)
+        box.append(hdr)
+        form = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        form.set_margin_top(14); form.set_margin_bottom(16); form.set_margin_start(16); form.set_margin_end(16)
+        e_name = Gtk.Entry(placeholder_text="Section name (e.g. In Progress)")
+        form.append(Gtk.Label(label="Section Name", xalign=0)); form.append(e_name)
+        box.append(form)
+        win.set_content(box)
+        def on_create(*_):
+            nm = e_name.get_text().strip()
+            if not nm:
+                return
+            def w():
+                try:
+                    self.client.request("POST", "/api/sections", {"project_id": project_id, "name": nm})
+                    self._sync_bg()
+                except Exception as e:
+                    GLib.idle_add(self._show_toast, f"Section error: {e}")
+            threading.Thread(target=w, daemon=True).start()
+            win.close()
+        save_btn.connect("clicked", on_create)
+        win.present()
 
     def _should_show_star_prompt(self) -> bool:
         if self.cfg.get("star_prompt_never"):
@@ -1193,6 +1381,22 @@ class TodoWindow(Adw.ApplicationWindow):
         form.append(Gtk.Label(label="Due Date", xalign=0))
         form.append(due_row)
 
+        td_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        e_time = Gtk.Entry(
+            text="" if is_new else (task.get("due_time") or ""),
+            placeholder_text="HH:MM (24h)",
+            hexpand=True,
+        )
+        e_dur = Gtk.Entry(
+            text="" if is_new else (str(task.get("duration_mins") or "") if (task.get("duration_mins") or 0) > 0 else ""),
+            placeholder_text="Duration (mins)",
+            hexpand=True,
+        )
+        td_row.append(e_time)
+        td_row.append(e_dur)
+        form.append(Gtk.Label(label="Due Time & Duration (optional)", xalign=0))
+        form.append(td_row)
+
         dl_row, e_dl = self._make_date_picker_row("" if is_new else task.get("deadline", ""))
         form.append(Gtk.Label(label="Deadline", xalign=0))
         form.append(dl_row)
@@ -1278,6 +1482,9 @@ class TodoWindow(Adw.ApplicationWindow):
             recur = e_recur.get_text().strip()
             lbls = [x.strip() for x in e_labels.get_text().split(",") if x.strip()]
             prio = prio_dd.get_selected() + 1
+            due_time_val = e_time.get_text().strip()
+            dur_raw = e_dur.get_text().strip()
+            dur_val = int(dur_raw) if dur_raw.isdigit() else 0
             if is_new:
                 payload = {
                     "content": content,
@@ -1285,6 +1492,8 @@ class TodoWindow(Adw.ApplicationWindow):
                     "project_id": sel_proj,
                     "priority": prio if prio != 1 else None,
                     "due_date": e_due.get_text().strip() or None,
+                    "due_time": due_time_val or None,
+                    "duration_mins": dur_val if dur_val > 0 else None,
                     "deadline": e_dl.get_text().strip(),
                     "due_string": recur or None,
                     "is_recurring": True if recur else None,
@@ -1301,6 +1510,8 @@ class TodoWindow(Adw.ApplicationWindow):
                         "project_id": sel_proj,
                         "priority": prio,
                         "due_date": e_due.get_text().strip(),
+                        "due_time": due_time_val,
+                        "duration_mins": dur_val,
                         "deadline": e_dl.get_text().strip(),
                         "due_string": recur,
                         "is_recurring": bool(recur),
@@ -1686,6 +1897,23 @@ class TodoWindow(Adw.ApplicationWindow):
         form.append(Gtk.Label(label="API Key (optional)", xalign=0))
         form.append(key_e)
         form.append(theme_row)
+        extras_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        cal_btn = Gtk.Button(label="📆 Copy Calendar .ics URL")
+        def _copy_cal(*_):
+            def w():
+                try:
+                    info = self.client.request("GET", "/api/calendar/token")
+                    full_u = self.client._url(info["url"])
+                    def _clip():
+                        Gdk.Display.get_default().get_clipboard().set(full_u)
+                        fb.set_text(f"Copied .ics feed URL: {full_u}")
+                    GLib.idle_add(_clip)
+                except Exception as e:
+                    GLib.idle_add(fb.set_text, f"Calendar feed error: {e}")
+            threading.Thread(target=w, daemon=True).start()
+        cal_btn.connect("clicked", _copy_cal)
+        extras_row.append(cal_btn)
+        form.append(extras_row)
         form.append(upd_row)
         form.append(fb)
         box.append(form)

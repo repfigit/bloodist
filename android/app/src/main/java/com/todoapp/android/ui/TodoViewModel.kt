@@ -215,6 +215,20 @@ class TodoViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    fun undoLast() {
+        viewModelScope.launch {
+            runCatching {
+                repo.executeUndo()
+            }.onSuccess { msg ->
+                _statusMsg.value = null
+                syncNow()
+                if (msg.isNotBlank()) _statusMsg.value = msg
+            }.onFailure { e ->
+                _statusMsg.value = "Undo: ${e.message}"
+            }
+        }
+    }
+
     fun addTask(input: CreateTaskRequest) {
         viewModelScope.launch {
             repo.createTask(input).onFailure { e ->

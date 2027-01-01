@@ -23,6 +23,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Undo
 import androidx.compose.material.icons.automirrored.filled.Label
 import androidx.compose.material.icons.automirrored.filled.List
 import androidx.compose.material.icons.filled.Add
@@ -408,6 +409,9 @@ fun TodoAppScreen(
                         }
                     },
                     actions = {
+                        IconButton(onClick = { vm.undoLast() }) {
+                            Icon(Icons.AutoMirrored.Filled.Undo, "Undo")
+                        }
                         IconButton(onClick = { showSearch = !showSearch; if (!showSearch) vm.setSearch("") }) {
                             Icon(Icons.Default.Search, "Search")
                         }
@@ -1108,6 +1112,8 @@ private fun TaskDetailSheet(
     var projectId by remember(task.id) { mutableStateOf(task.projectId) }
     var showInlineNewProj by remember { mutableStateOf(false) }
     var dueDate by remember(task.id) { mutableStateOf(task.dueDate) }
+    var dueTime by remember(task.id) { mutableStateOf(task.dueTime) }
+    var durationText by remember(task.id) { mutableStateOf(if (task.durationMins > 0) task.durationMins.toString() else "") }
     var deadline by remember(task.id) { mutableStateOf(task.deadline) }
     var pickDateFor by remember { mutableStateOf<String?>(null) }
     var recur by remember(task.id) { mutableStateOf(if (task.isRecurring) task.dueString else "") }
@@ -1180,6 +1186,22 @@ private fun TaskDetailSheet(
                             Icon(Icons.Default.DateRange, "Pick deadline")
                         }
                     },
+                    modifier = Modifier.weight(1f),
+                )
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                OutlinedTextField(
+                    value = dueTime,
+                    onValueChange = { dueTime = it },
+                    label = { Text("Time (HH:MM)") },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f),
+                )
+                OutlinedTextField(
+                    value = durationText,
+                    onValueChange = { durationText = it.filter { ch -> ch.isDigit() } },
+                    label = { Text("Duration (mins)") },
+                    singleLine = true,
                     modifier = Modifier.weight(1f),
                 )
             }
@@ -1331,6 +1353,8 @@ private fun TaskDetailSheet(
                                     projectId = projectId,
                                     priority = priority,
                                     dueDate = dueDate.trim(),
+                                    dueTime = dueTime.trim(),
+                                    durationMins = durationText.trim().toIntOrNull() ?: 0,
                                     dueString = recur.trim(),
                                     isRecurring = recur.isNotBlank(),
                                     deadline = deadline.trim(),

@@ -218,6 +218,21 @@ final class TodoStore: ObservableObject {
         } while needsResync
     }
 
+    func undoLast() async throws {
+        _ = try await api.executeRaw(method: "POST", path: "/api/undo", bodyJson: "{}")
+        await syncNow()
+    }
+
+    func fetchCalendarUrl() async throws -> String {
+        let data = try await api.executeRaw(method: "GET", path: "/api/calendar/token", bodyJson: "")
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let path = obj["url"] as? String else {
+            throw ApiError.invalidURL("Invalid calendar feed response")
+        }
+        let base = serverURL.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        return base + path
+    }
+
     func testConnection() async -> String {
         do {
             let h = try await api.health()

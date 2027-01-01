@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-pub const APP_VERSION: &str = "0.4.4";
+pub const APP_VERSION: &str = "0.5.0";
 pub const REPO_URL: &str = "https://github.com/repfigit/bloodist";
 pub const STAR_PROMPT_PERIOD_SECS: i64 = 14 * 24 * 60 * 60;
 
@@ -124,6 +124,24 @@ pub struct CommentItem {
     pub created_at: i64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SectionItem {
+    pub id: i64,
+    pub project_id: i64,
+    pub name: String,
+    #[serde(default)]
+    pub sort_order: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct FilterItem {
+    pub id: i64,
+    pub name: String,
+    pub query: String,
+    #[serde(default = "default_color")]
+    pub color: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct SyncSnapshot {
     #[serde(default)]
@@ -133,7 +151,11 @@ pub struct SyncSnapshot {
     #[serde(default)]
     pub projects: Vec<ProjectItem>,
     #[serde(default)]
+    pub sections: Vec<SectionItem>,
+    #[serde(default)]
     pub labels: Vec<LabelItem>,
+    #[serde(default)]
+    pub filters: Vec<FilterItem>,
     #[serde(default)]
     pub tasks: Vec<TaskItem>,
 }

@@ -276,6 +276,7 @@ pub fn index_html() -> str {
         <span class="sse-dot" id="sse-dot" title="Live SSE sync"></span>
       </div>
       <button class="add-task-side" id="focus-add">+ Add task</button>
+      <button class="nav-btn" data-view="briefing"><span class="nav-left">☀️ <span class="nav-name">Briefing</span></span></button>
       <button class="nav-btn active" data-view="inbox"><span class="nav-left">📥 <span class="nav-name">Inbox</span></span><span class="nav-count" id="c-inbox">0</span></button>
       <button class="nav-btn" data-view="today"><span class="nav-left">📅 <span class="nav-name">Today</span></span><span class="nav-count" id="c-today">0</span></button>
       <button class="nav-btn" data-view="upcoming"><span class="nav-left">🗓️ <span class="nav-name">Upcoming</span></span><span class="nav-count" id="c-upcoming">0</span></button>
@@ -332,7 +333,7 @@ pub fn index_html() -> str {
           <button class="btn ghost" id="view-mode-btn" type="button" style="display:none" title="Toggle List / Kanban Board">▦ Board</button>
           <button class="btn ghost" id="add-section-btn" type="button" style="display:none" title="Add section to project">+ Section</button>
           <button class="btn ghost" id="undo-btn" type="button" title="Undo last change (Ctrl+Z)">↶ Undo</button>
-          <input class="search" id="search" type="search" placeholder="Search tasks…" />
+          <input class="search" id="search" type="search" placeholder="Search or Filter DSL (Enter)…" />
         </div>
       </div>
 
@@ -624,6 +625,8 @@ pub fn index_html() -> str {
     let activeNav = { kind: 'view', value: 'inbox' };
     let projectBoardMode = false;
     let activeFilterTasks = null;
+    let activeBriefing = null;
+    let adHocFilterQuery = '';
     let searchQuery = '';
     let editingTaskId = null;
     let dragState = null;
@@ -682,7 +685,11 @@ pub fn index_html() -> str {
           const nextSnap = await api('/api/sync');
           if (myGen !== sessionGen) return;
           snap = nextSnap;
-          if (activeNav.kind === 'filter') {
+          if (activeNav.kind === 'view' && activeNav.value === 'briefing') {
+            const br = await api('/api/briefing');
+            if (myGen !== sessionGen) return;
+            activeBriefing = br;
+          } else if (activeNav.kind === 'filter') {
             const f = (snap.filters || []).find(x => x.id === activeNav.value);
             if (f) {
               const fTasks = await api('/api/tasks/filter?q=' + encodeURIComponent(f.query));
@@ -692,6 +699,10 @@ pub fn index_html() -> str {
               activeNav = { kind: 'view', value: 'inbox' };
               activeFilterTasks = null;
             }
+          } else if (activeNav.kind === 'adhoc_filter' && adHocFilterQuery) {
+            const fTasks = await api('/api/tasks/filter?q=' + encodeURIComponent(adHocFilterQuery));
+            if (myGen !== sessionGen) return;
+            activeFilterTasks = fTasks;
           }
           renderSidebar();
           renderProjectSelects();
@@ -830,10 +841,10 @@ pub fn index_html() -> str {
       const today = snap.today;
       const inboxId = inboxProject()?.id;
       const q = searchQuery.trim().toLowerCase();
-      if (activeNav.kind === 'filter') {
+      if (activeNav.kind === 'filter' || activeNav.kind === 'adhoc_filter') {
         return (activeFilterTasks || []).filter(t => {
           if (t.parent_id !== 0) return false;
-          if (!q) return true;
+          if (!q || activeNav.kind === 'adhoc_filter') return true;
           const hay = (t.content + ' ' + t.description + ' ' + (t.labels || []).join(' ')).toLowerCase();
           return hay.includes(q);
         });
@@ -910,7 +921,7 @@ pub fn index_html() -> str {
       mainContent.classList.toggle('wide', isProj && projectBoardMode);
 
       if (activeNav.kind === 'view') {
-        const names = { inbox: 'Inbox', today: 'Today', upcoming: 'Upcoming', all_open: 'All Open Tasks', completed: 'Completed' };
+        const names = { briefing: 'Daily Briefing', inbox: 'Inbox', today: 'Today', upcoming: 'Upcoming', all_open: 'All Open Tasks', completed: 'Completed' };
         titleEl.textContent = names[activeNav.value] || 'Tasks';
       } else if (activeNav.kind === 'project') {
         titleEl.textContent = projectById(activeNav.value)?.name || 'Project';
@@ -919,10 +930,44 @@ pub fn index_html() -> str {
       } else if (activeNav.kind === 'filter') {
         const f = (snap.filters || []).find(x => x.id === activeNav.value);
         titleEl.textContent = f ? ('Filter: ' + f.name) : 'Filter';
+      } else if (activeNav.kind === 'adhoc_filter') {
+        titleEl.textContent = 'DSL: ' + adHocFilterQuery;
+      }
+
+      const container = document.getElementById('task-container');
+      if (activeNav.kind === 'view' && activeNav.value === 'briefing') {
+        const br = activeBriefing;
+        if (!br) {
+          container.innerHTML = '<div class="empty">Loading daily briefing…</div>';
+          return;
+        }
+        const st = br.stats || {};
+        let html = `<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:10px;margin-bottom:18px">
+          <div class="quick-add" style="margin:0;text-align:center"><div style="font-size:1.4rem;font-weight:700;color:var(--ok)">${st.completed_today || 0}</div><div class="hint">Done Today</div></div>
+          <div class="quick-add" style="margin:0;text-align:center"><div style="font-size:1.4rem;font-weight:700">${st.completed_7d || 0}</div><div class="hint">Last 7 Days</div></div>
+          <div class="quick-add" style="margin:0;text-align:center"><div style="font-size:1.4rem;font-weight:700;color:var(--p2)">${st.current_streak_days || 0}d</div><div class="hint">Streak</div></div>
+          <div class="quick-add" style="margin:0;text-align:center"><div style="font-size:1.4rem;font-weight:700;color:${(br.overdue || []).length ? 'var(--overdue)' : 'var(--text)'}">${(br.overdue || []).length}</div><div class="hint">Overdue</div></div>
+        </div>`;
+        if ((br.due_today || []).length) {
+          html += `<div class="group-header"><span>Due Today · ${esc(br.today)}</span><span>${br.due_today.length}</span></div><div class="task-list">${br.due_today.map(renderTaskCard).join('')}</div>`;
+        }
+        if ((br.overdue || []).length) {
+          html += `<div class="group-header" style="color:var(--overdue)"><span>Overdue (${br.overdue.length})</span><button class="group-action" onclick="rescheduleOverdueToToday()">Reschedule all to Today</button></div><div class="task-list">${br.overdue.map(renderTaskCard).join('')}</div>`;
+        }
+        if ((br.upcoming_7d || []).length) {
+          html += `<div class="group-header"><span>Upcoming (7 Days)</span><span>${br.upcoming_7d.length}</span></div><div class="task-list">${br.upcoming_7d.map(renderTaskCard).join('')}</div>`;
+        }
+        if ((br.inbox_triage || []).length) {
+          html += `<div class="group-header"><span>Inbox Triage (No Date)</span><span>${br.inbox_triage.length}</span></div><div class="task-list">${br.inbox_triage.map(renderTaskCard).join('')}</div>`;
+        }
+        if (!(br.due_today || []).length && !(br.overdue || []).length && !(br.upcoming_7d || []).length && !(br.inbox_triage || []).length) {
+          html += '<div class="empty">All clear for your daily briefing!</div>';
+        }
+        container.innerHTML = html;
+        return;
       }
 
       const tasks = filteredTasks();
-      const container = document.getElementById('task-container');
       const projSections = isProj ? (snap.sections || []).filter(s => s.project_id === activeNav.value) : [];
 
       if (isProj && projectBoardMode) {
@@ -1487,7 +1532,16 @@ pub fn index_html() -> str {
     });
 
     document.querySelectorAll('aside .nav-btn[data-view]').forEach(b => {
-      b.onclick = () => { activeNav = { kind: 'view', value: b.dataset.view }; closeSidebarMobile(); renderSidebar(); renderProjectSelects(); renderMain(); };
+      b.onclick = async () => {
+        activeNav = { kind: 'view', value: b.dataset.view };
+        closeSidebarMobile();
+        if (b.dataset.view === 'briefing') {
+          activeBriefing = await api('/api/briefing');
+        }
+        renderSidebar();
+        renderProjectSelects();
+        renderMain();
+      };
     });
     document.getElementById('new-project-btn').onclick = () => {
       renderProjectsManager();
@@ -1535,7 +1589,29 @@ pub fn index_html() -> str {
     });
     document.getElementById('focus-add').onclick = () => { closeSidebarMobile(); openNewTaskModal(); };
     document.getElementById('menu-toggle').onclick = () => document.getElementById('sidebar').classList.toggle('open');
-    document.getElementById('search').addEventListener('input', (e) => { searchQuery = e.target.value; renderMain(); });
+    document.getElementById('search').addEventListener('input', (e) => {
+      searchQuery = e.target.value;
+      if (activeNav.kind === 'adhoc_filter' && !searchQuery.trim()) {
+        activeNav = { kind: 'view', value: 'inbox' };
+        adHocFilterQuery = '';
+      }
+      renderMain();
+    });
+    document.getElementById('search').addEventListener('keydown', async (e) => {
+      if (e.key === 'Enter' && e.target.value.trim()) {
+        e.preventDefault();
+        const q = e.target.value.trim();
+        try {
+          activeFilterTasks = await api('/api/tasks/filter?q=' + encodeURIComponent(q));
+          adHocFilterQuery = q;
+          activeNav = { kind: 'adhoc_filter', value: q };
+          renderSidebar();
+          renderMain();
+        } catch (err) {
+          showToast(err.message || 'Invalid filter DSL');
+        }
+      }
+    });
     async function performUndo() {
       try {
         const res = await api('/api/undo', { method: 'POST' });
@@ -1784,6 +1860,8 @@ pub fn index_html() -> str {
       sessionGen += 1;
       snap = null;
       activeFilterTasks = null;
+      activeBriefing = null;
+      adHocFilterQuery = '';
       editingTaskId = null;
       closeAllModals();
       for (const id of ['task-container', 'project-nav', 'label-nav', 'filter-nav', 'ed-subtasks', 'ed-comments', 'act-list', 'wh-list']) {

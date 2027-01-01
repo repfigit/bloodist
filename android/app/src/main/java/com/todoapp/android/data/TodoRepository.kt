@@ -45,6 +45,11 @@ class TodoRepository(context: Context) {
         }
     }
 
+    suspend fun executeUndo(): String {
+        api.executeRaw("POST", "/api/undo", "{}")
+        return ""
+    }
+
     suspend fun testConnection(): Result<HealthDto> = runCatching { api.health() }
 
     suspend fun checkAppVersion(): Result<AppVersionDto> = runCatching { api.appVersion() }

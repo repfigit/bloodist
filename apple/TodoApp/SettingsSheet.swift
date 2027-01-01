@@ -50,6 +50,32 @@ struct SettingsSheet: View {
                         Text("\(store.pendingCount) pending")
                             .foregroundStyle(.secondary)
                     }
+                    Button("Undo Last Change") {
+                        Task {
+                            do {
+                                _ = try await store.undoLast()
+                                feedback = "Undid last change"
+                            } catch {
+                                feedback = "Undo: \(error.localizedDescription)"
+                            }
+                        }
+                    }
+                    Button("Copy Calendar .ics URL") {
+                        Task {
+                            do {
+                                let url = try await store.fetchCalendarUrl()
+                                #if os(macOS)
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString(url, forType: .string)
+                                #elseif os(iOS)
+                                UIPasteboard.general.string = url
+                                #endif
+                                feedback = "Copied: \(url)"
+                            } catch {
+                                feedback = "Calendar feed error: \(error.localizedDescription)"
+                            }
+                        }
+                    }
                     Button("Sync Now") {
                         Task {
                             await store.syncNow()
