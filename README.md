@@ -23,35 +23,44 @@ The backend is a single ~6 MB native binary written in [Blood](https://github.co
 ## Key Features
 
 ### Task Management & Organization
-- **Todoist-style Views:** **Inbox**, **Today** (Today tasks at the top, Overdue right below with one-click *Reschedule all to Today*), **Upcoming** (grouped by date), **All Open**, **Completed**, **Projects**, **Labels**, and instant **Search**.
-- **Rich Tasks:** Priority levels **`P1`–`P4`** (color-coded rings, type-refined `1..=4` in Blood), descriptions, **subtasks**, **comments**, **due dates**, **deadlines**, **labels**, and **drag-to-reorder**.
-- **Calendar Date Pickers:** Native date pickers across every platform (`Gtk.Calendar` on Linux, Material 3 `DatePickerDialog` on Android, SwiftUI `DatePicker` on macOS/iOS, `<input type="date">` on Web) plus one-tap **Today / +1d / +1w / Clear** shortcuts.
+- **Todoist-style Views:** **Inbox**, **Today** (Today tasks at the top, Overdue right below with one-click *Reschedule all to Today*), **Upcoming** (grouped by date), **All Open**, **Completed**, **Projects** (with **Sections** and **List / Kanban Board** toggle in Web UI), **Labels**, **Saved Filters**, and instant **Search**.
+- **Rich Tasks:** Priority levels **`P1`–`P4`** (color-coded rings, type-refined `1..=4` in Blood), descriptions, **subtasks**, **comments**, **due dates**, **due times (`HH:MM`) & durations (`duration_mins`)**, **deadlines**, **labels**, **sections**, and **drag-to-reorder** (plus Kanban drag across sections).
+- **Saved Filters & Boolean Filter Query DSL:** Create reusable saved filters or query `/api/tasks/filter?q=...` using boolean expressions (`today`, `overdue`, `upcoming`, `no date`, `has time`, `recurring`, `open`, `completed`, `7 days`, `p1`–`p4`, `#Project`, `@label`, `&`, `|`, `!`, `(...)`).
+- **Live iCalendar Feed (`.ics`):** Revocable 192-bit secret calendar URL (`/api/calendar/<token>.ics`) emitting RFC 5545 `VCALENDAR` / `VEVENT` entries (all-day and timed with duration) for Apple Calendar, Google Calendar, and Thunderbird — safe to subscribe even when `TODO_API_KEY` is enabled, with one-click token rotation (`/api/calendar/token/rotate`).
+- **Activity Log, Undo, Streaks & Export:** Immutable audit log (`GET /api/activity`) with actor attribution, one-click **Undo** (`POST /api/undo` / `Ctrl+Z` / `Cmd+Z` — reverses task create, update, recurring completion, and restores deleted tasks with comments, subtasks, labels, and `external_id`), completion streak stats (`GET /api/stats`), and full **JSON / Markdown export** (`GET /api/export?format=json|md`).
+- **Calendar Date Pickers:** Native date pickers across every platform (`Gtk.Calendar` on Linux, Material 3 `DatePickerDialog` on Android, SwiftUI `DatePicker` on macOS/iOS, `egui` calendar on Windows, `<input type="date">` on Web) plus one-tap **Today / +1d / +1w / Clear** shortcuts.
 - **Full Project & Label Management:** Create projects directly from the sidebar *or* inline from the New/Edit Task dialog, rename/recolor projects and labels, and safely delete projects (deleting a project automatically moves its tasks to **Inbox** — tasks are never lost; deleting all tasks leaves the project intact).
-- **Inline Delete & Quick-Reschedule:** Delete or reschedule (`Today`, `+1d`, `+1w`) tasks directly from the list without opening a modal.
+- **Inline Delete & Quick-Reschedule:** Delete or reschedule (`Today`, `+1d`, `+1w`) tasks directly from the list without opening a modal; press **`Esc`** to close any dialog across Web, Linux, Windows, and macOS.
 
 ### Natural-Language Quick-Add & Recurring Tasks
 - **Quick-Add NLP:** Type naturally in the Quick-Add bar, CLI, or MCP tools:
   ```text
+  Dentist tomorrow at 2:30pm for 45m p2 #Health @errands
   Pay rent tomorrow p1 #Finances @bills every month
   ```
-  Recognizes `today`, `tomorrow`, `next mon`..`sun`, `next week`, `p1`–`p4`, `#Project`, `@label`, and recurrence rules.
-- **Smart Recurrence:** Pick a preset (**Every day**, **Every weekday**, **Every week**, **Every 2 weeks**, **Every month**, **Every year**) or enter custom rules like `every 3 days`, `every friday`, or `every 1st Mar`. Completing a recurring task automatically calculates and advances `due_date` instead of closing it.
+  Recognizes `today`, `tomorrow`, `at 2:30pm` / `at 14:30` / `9am`, `for 45m` / `for 1h30m`, `next mon`..`sun`, `next week`, `p1`–`p4`, `#Project`, `@label`, and recurrence rules.
+- **Smart Recurrence:** Pick a preset (**Every day**, **Every weekday**, **Every week**, **Every 2 weeks**, **Every month**, **Every year**) or enter custom rules like `every 3 days`, `every friday`, or `every 1st Mar`. Completing a recurring task automatically logs completion history and advances `due_date` instead of closing it.
 
-### Real-Time & Offline-First Sync
-- **Instant Live Sync:** Every create, edit, complete, delete, or reorder broadcasts over **Server-Sent Events (`/api/events`)** so all open Web, Android, Linux, and macOS/iOS clients update in real time.
-- **True Offline-First Native Clients:** Android (Room SQLite), Linux (local SQLite), and Apple (atomic local cache) store a full local snapshot plus a FIFO mutation outbox (`pending_ops`). Create, edit, complete, and delete tasks offline — changes automatically replay and reconcile the instant connectivity returns.
+### Real-Time, Delta & Offline-First Sync
+- **Instant Live Sync & Delta Protocol:** Every mutation bumps a monotonic `sync_rev`, records tombstones on delete, supports `GET /api/sync?since_rev=N` delta sync and `Idempotency-Key` deduplication on task create/complete, and broadcasts over **Server-Sent Events (`/api/events`)**.
+- **True Offline-First Native Clients:** Android (Room SQLite with non-destructive migrations), Linux (local SQLite), Windows (JSON cache + outbox), and Apple (atomic local cache) store a full local snapshot plus an **origin-bound FIFO mutation outbox** (`pending_ops`). Create, edit, complete, and delete tasks offline — changes replay strictly against their originating server, preserve offline-created task completions, and quarantine `401`/`403` denied deletes non-destructively.
+- **Integrity-Checked Self-Updates:** `/api/app-version` publishes live SHA-256 digests (`linux_sha256`, `windows_sha256`, `macos_sha256`, `apk_sha256`) and the Linux, Windows, and Android self-updaters fail closed on missing or mismatched digests.
 
 ### Multi-Platform Native Clients (Self-Hosted Distribution)
-- **Web UI:** Zero-dependency responsive dark-mode app embedded directly in the server binary (no Node build step).
-- **Android (`android/`):** Native **Kotlin + Jetpack Compose (Material 3) + Room** app with a **Home-Screen Widget**, **due-task push reminders** (WorkManager), offline sync, and **one-tap in-app self-updates** directly from your server (`/api/app-version` + `/download/todo-app.apk`).
-- **Linux (`linux/`):** Native **GTK4 + Libadwaita** desktop app (Ubuntu, Debian, Arch/Omarchy) with one-line self-hosted installer (`curl | bash`) and **in-app / CLI self-updates** (`todo-app --update`).
-- **Windows (`windows/`):** Single 5 MB standalone native Rust (`eframe`/`egui`) `.exe` with embedded icon, zero runtime dependencies (Windows 10/11), calendar date pickers, offline cache + FIFO outbox, live SSE, in-app self-updater, and one-line PowerShell installer.
+- **Web UI:** Zero-dependency responsive dark-mode app embedded directly in the server binary (no Node build step) with token unlock modal, Kanban board, Saved Filters, Activity & Undo, Calendar `.ics`, Webhooks, and JSON/Markdown export.
+- **Android (`android/`):** Native **Kotlin + Jetpack Compose (Material 3) + Room** app with a **Home-Screen Widget**, **due-task push reminders** (WorkManager), offline sync, and **one-tap SHA-256 verified in-app self-updates** directly from your server (`/api/app-version` + `/download/todo-app.apk`).
+- **Linux (`linux/`):** Native **GTK4 + Libadwaita** desktop app (Ubuntu, Debian, Arch/Omarchy) with one-line self-hosted installer (`curl | bash`), Undo button, and **SHA-256 verified in-app / CLI self-updates** (`todo-app --update`).
+- **Windows (`windows/`):** Single 5 MB standalone native Rust (`eframe`/`egui`) `.exe` with embedded icon, zero runtime dependencies (Windows 10/11), calendar date pickers, Undo, offline cache + origin-bound FIFO outbox, live SSE, **SHA-256 verified in-app self-updater**, and one-line PowerShell installer.
 - **macOS, iPhone & iPad (`apple/`):** Zero-dependency universal **SwiftUI** app (`TARGETED_DEVICE_FAMILY = 1,2` for iPhone + iPad, plus universal `arm64 + x86_64` macOS) with a **macOS Menu Bar popover (`MenuBarExtra`)**, `⌘N` / `⌘R` shortcuts, swipe actions on iPhone/iPad, and a one-line macOS installer.
-- **CLI (`cli/todo`):** Thin zero-dependency Python CLI with `--json` output for terminal workflows and shell scripts.
+- **CLI (`cli/todo`):** Thin zero-dependency Python CLI with `--json` output, Filter DSL queries, daily briefing, undo, activity, stats, calendar token, and export.
 
-### Built-In AI Agent Integration (MCP + Scoped Tokens)
-- **Streamable HTTP MCP Server (`/mcp`):** Built directly into `todo-server` (JSON-RPC 2.0, protocol `2025-03-26`) — no extra daemon or port required. Exposes 10 typed tools (`todo_list`, `todo_get`, `todo_add`, `todo_update`, `todo_complete`, `todo_reopen`, `todo_delete`, `todo_comment`, `todo_projects`, `todo_labels`).
-- **Scoped Bearer Tokens:** Separate optional tokens for full access (`TODO_API_KEY`), **delete-protected autonomous agents** (`TODO_AGENT_TOKEN` — can read, add, update, complete, and comment, but all `DELETE` and `todo_delete` calls are rejected with `403`/error), and **read-only** clients (`TODO_READONLY_TOKEN`).
+### Built-In AI Agent Integration (MCP, Briefing & Webhooks)
+- **Streamable HTTP MCP Server (`/mcp`):** Built directly into `todo-server` (JSON-RPC 2.0, protocol `2025-03-26`) — no extra daemon or port required:
+  - **15 Typed Tools:** `todo_list`, `todo_filter`, `todo_briefing`, `todo_activity`, `todo_undo`, `todo_get`, `todo_add`, `todo_update`, `todo_complete`, `todo_reopen`, `todo_delete`, `todo_comment`, `todo_projects`, `todo_sections`, `todo_labels`.
+  - **MCP Resources:** `bloodist://today`, `bloodist://inbox`, `bloodist://briefing`, `bloodist://activity`.
+  - **MCP Prompts:** `daily_review`, `triage_inbox`, `plan_week` (with live workspace context embedded).
+- **Scoped Bearer Tokens & Actor Attribution:** Constant-time token validation for full access (`TODO_API_KEY`), **delete-protected autonomous agents** (`TODO_AGENT_TOKEN` — can read, add, update, complete, and comment, while `DELETE`, `POST /api/undo`, `todo_delete`, `todo_undo`, webhooks, and calendar secret endpoints require full access), and **read-only** clients (`TODO_READONLY_TOKEN`). Optional `X-Bloodist-Actor` header tags audit entries (agent tokens are always constrained to `agent` / `agent:<name>`).
+- **HMAC-SHA256 Outbound Webhooks (`/api/webhooks`):** Full-access-managed event webhooks signed with `X-Bloodist-Signature: sha256=<hex>` over `<timestamp_ms>.<body>`, bounded timeouts + 1 retry, and a strict destination policy (`https://` anywhere; cleartext `http://` restricted strictly to `localhost`, `127.0.0.1`, `[::1]`, `*.ts.net`, and RFC 6598 `100.64.0.0/10`, revalidated at delivery time).
 
 ### One-Time Todoist Migration
 - **`tools/import_todoist.py`:** Idempotent importer using Todoist's unified API v1 (`projects`, `sections`, `labels`, `tasks`, due dates, recurrences, deadlines, descriptions, subtasks). Deduplicates by `external_id` so re-running never creates duplicates, and never saves your Todoist token to disk.
@@ -102,7 +111,7 @@ Open **`http://127.0.0.1:8095`** in your browser.
 | `TODO_WINDOWS_DIR` | `windows` | Directory served at `/download/windows/*` |
 | `TODO_CLI_PATH` | `cli/todo` | File served at `/download/cli/todo` |
 
-> **Auth behavior:** If none of `TODO_API_KEY`, `TODO_AGENT_TOKEN`, or `TODO_READONLY_TOKEN` are set, the server runs open (convenient on a private Tailscale tailnet). As soon as any token is set, all `/api/*` and `/mcp` endpoints require a valid `Authorization: Bearer <token>` header (or `?token=` for SSE).
+> **Auth behavior:** If none of `TODO_API_KEY`, `TODO_AGENT_TOKEN`, or `TODO_READONLY_TOKEN` are set, the server runs open (convenient on a private Tailscale tailnet). As soon as any token is set, all `/api/*` and `/mcp` endpoints require a valid `Authorization: Bearer <token>` header (`?token=` is accepted exclusively on the browser SSE `/api/events` route; `/api/calendar/<token>.ics` authenticates via its revocable 192-bit feed token).
 
 ### 4. Run Permanently with `systemd --user` (Linux)
 
@@ -121,8 +130,9 @@ Environment=TODO_DB=/path/to/todo-app/todo.db
 Environment=TODO_PUBLIC_URL=https://todo.your-tailnet.ts.net:8095
 Environment=TODO_APK_PATH=/path/to/todo-app/android/app/build/outputs/apk/debug/app-debug.apk
 Environment=TODO_LINUX_DIR=/path/to/todo-app/linux
-Environment=TODO_APPLE_DIR=/path/to/todo-app/apple
-Environment=TODO_CLI_PATH=/path/to/todo-app/cli/todo
+Environment=TODO_APPLE_DIR=/path/to/bloodist/apple
+Environment=TODO_WINDOWS_DIR=/path/to/bloodist/windows
+Environment=TODO_CLI_PATH=/path/to/bloodist/cli/todo
 # Optional scoped tokens:
 # Environment=TODO_API_KEY=your-full-secret
 # Environment=TODO_AGENT_TOKEN=your-agent-secret
@@ -257,10 +267,17 @@ curl -fsSL https://todo.example.com/download/cli/todo -o ~/.local/bin/todo && ch
 Usage:
 ```sh
 todo today
-todo add "Book flights tomorrow p2 #Personal @travel"
+todo add "Dentist tomorrow at 2:30pm for 45m p2 #Health @errands"
+todo filter "(today | overdue) & p1"
+todo briefing
 todo done 42
+todo undo
 todo reschedule 42 +3d
 todo comment 42 "Confirmation #ABC123"
+todo stats
+todo activity --limit 15
+todo calendar
+todo export --format md > tasks.md
 todo projects --json
 ```
 
@@ -290,14 +307,16 @@ Point any Streamable HTTP MCP client (**OpenCode**, **Claude Code**, **Codex**, 
 ## Repository Structure
 
 ```text
-todo-app/
-├── server/          # Blood HTTP/SSE/MCP server, SQLite store, recurrence/NLP engine, embedded Web UI
-├── android/         # Native Kotlin + Jetpack Compose + Room Android app (widget, reminders, updater)
+bloodist/
+├── server/          # Blood HTTP/SSE/MCP server, SQLite store, Filter DSL, .ics calendar, HMAC webhooks, embedded Web UI, pkg/verify proofs
+├── android/         # Native Kotlin + Jetpack Compose + Room Android app (widget, reminders, SHA-256 updater)
 ├── apple/           # Universal SwiftUI macOS + iPhone/iPad (iOS/iPadOS) Xcode project + macOS installer
-├── windows/         # Standalone native Windows x86_64 Rust (egui) app + PowerShell installer
-├── linux/           # Native GTK4 + Libadwaita Linux desktop app + self-updating installer
+├── windows/         # Standalone native Windows x86_64 Rust (egui) app + PowerShell installer + SHA-256 updater
+├── linux/           # Native GTK4 + Libadwaita Linux desktop app + SHA-256 self-updating installer
 ├── cli/             # Thin zero-dependency Python CLI (`todo`)
 ├── tools/           # Todoist API v1 importer (`import_todoist.py`)
+├── docs/            # Roadmap (`ROADMAP.md`) and peer-audit convergence tracker (`AUDIT-TRACKER.md`)
+├── .github/         # GitHub Actions CI workflow (privacy gate, Python, Windows Rust, Android Kotlin)
 └── LICENSE          # MIT
 ```
 
