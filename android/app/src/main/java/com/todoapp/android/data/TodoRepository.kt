@@ -32,17 +32,19 @@ class TodoRepository(context: Context) {
     suspend fun saveSettings(url: String, key: String) {
         val newUrl = url.trim().trimEnd('/')
         val newKey = key.trim()
-        val changed = newUrl != serverUrl() || newKey != apiKey()
+        val serverChanged = newUrl != serverUrl()
         prefs.edit()
             .putString("server_url", newUrl)
             .putString("api_key", newKey)
             .apply()
-        if (changed) {
-            // Clear pending outbox & cached snapshot on server/credential identity change
-            for (op in dao.getPendingOps()) {
-                dao.removeOp(op.opId)
+        if (serverChanged) {
+            // Clear outbox/cache only when switching servers (preserve offline work on same-server key rotation)
+            syncMutex.withLock {
+                for (op in dao.getPendingOps()) {
+                    dao.removeOp(op.opId)
+                }
+                dao.replaceSnapshot(emptyList(), emptyList(), emptyList())
             }
-            dao.replaceSnapshot(emptyList(), emptyList(), emptyList())
         }
     }
 
@@ -66,8 +68,8 @@ class TodoRepository(context: Context) {
                 } catch (e: kotlinx.coroutines.CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    // Drop terminal 401/403/404 so rejected or deleted ops never deadlock or replay across scopes
-                    if (e.message?.contains("HTTP 404") == true || isTerminalAuthError(e)) {
+                    // Drop terminal 403/404; preserve pending ops on 401 so credential rotation never loses offline work
+                    if (e.message?.contains("HTTP 404") == true || e.message?.contains("HTTP 403") == true) {
                         dao.removeOp(op.opId)
                     } else {
                         if (!fromWorker) {

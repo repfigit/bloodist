@@ -183,6 +183,7 @@ data class AppVersionDto(
     @SerialName("version_name") val versionName: String = "",
     @SerialName("apk_available") val apkAvailable: Boolean = false,
     @SerialName("apk_url") val apkUrl: String = "/download/todo-app.apk",
+    @SerialName("apk_sha256") val apkSha256: String = "",
 )
 
 @Serializable

@@ -510,8 +510,11 @@ priv fn dispatch_mcp_tool(
                     return tool_err(id_raw, msg)
                 }
                 try {
+                    let rev_before = TodoStore.sync_rev()?
                     let l = TodoStore.create_label(CreateLabelInput { name: args.create_name, color: args.color })?
-                    if actor != "user" { TodoStore.tag_latest_activity(actor)? }
+                    if actor != "user" && TodoStore.sync_rev()? > rev_before {
+                        TodoStore.tag_latest_activity(actor)?
+                    }
                     broadcast_sync("label_created", l.id)
                     return tool_ok(id_raw, std.json.encode<Label>(l))
                 } catch {

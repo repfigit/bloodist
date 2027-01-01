@@ -627,20 +627,26 @@ pub fn index_html() -> str {
 
     let refreshInFlight = false;
     let refreshQueued = false;
+    let sessionGen = 0;
     async function refresh() {
       if (refreshInFlight) {
         refreshQueued = true;
         return;
       }
       refreshInFlight = true;
+      const myGen = sessionGen;
       try {
         do {
           refreshQueued = false;
-          snap = await api('/api/sync');
+          const nextSnap = await api('/api/sync');
+          if (myGen !== sessionGen) return;
+          snap = nextSnap;
           if (activeNav.kind === 'filter') {
             const f = (snap.filters || []).find(x => x.id === activeNav.value);
             if (f) {
-              activeFilterTasks = await api('/api/tasks/filter?q=' + encodeURIComponent(f.query));
+              const fTasks = await api('/api/tasks/filter?q=' + encodeURIComponent(f.query));
+              if (myGen !== sessionGen) return;
+              activeFilterTasks = fTasks;
             } else {
               activeNav = { kind: 'view', value: 'inbox' };
               activeFilterTasks = null;
@@ -650,7 +656,7 @@ pub fn index_html() -> str {
           renderProjectSelects();
           renderMain();
           if (typeof editingTaskId === 'number') renderSubtasksAndComments(editingTaskId);
-        } while (refreshQueued);
+        } while (refreshQueued && myGen === sessionGen);
       } finally {
         refreshInFlight = false;
       }
@@ -1618,8 +1624,15 @@ pub fn index_html() -> str {
     });
 
     async function loadCalendarModal() {
-      const info = await api('/api/calendar/token');
-      document.getElementById('cal-url').value = window.location.origin + info.url;
+      const inp = document.getElementById('cal-url');
+      inp.value = '';
+      try {
+        const info = await api('/api/calendar/token');
+        inp.value = window.location.origin + info.url;
+      } catch (err) {
+        inp.value = '';
+        showToast(err.message || 'Calendar token requires full access');
+      }
     }
     document.getElementById('calendar-btn').onclick = async () => {
       closeSidebarMobile();
@@ -1719,6 +1732,7 @@ pub fn index_html() -> str {
     document.getElementById('export-json-btn').onclick = () => downloadExport('json');
     document.getElementById('export-md-btn').onclick = () => downloadExport('md');
     function clearSensitiveDom() {
+      sessionGen += 1;
       snap = null;
       activeFilterTasks = null;
       editingTaskId = null;
@@ -1727,10 +1741,16 @@ pub fn index_html() -> str {
         const el = document.getElementById(id);
         if (el) el.innerHTML = '';
       }
-      for (const id of ['c-inbox', 'c-today', 'c-upcoming', 'c-open', 'c-completed']) {
+      for (const id of ['c-inbox', 'c-today', 'c-upcoming', 'c-open', 'c-completed', 'act-stats']) {
         const el = document.getElementById(id);
         if (el) el.textContent = '';
       }
+      for (const id of ['cal-url', 'ed-content', 'ed-desc', 'ed-due', 'ed-time', 'ed-dur', 'ed-deadline', 'ed-recur', 'ed-labels', 'new-subtask', 'new-comment', 'qa-content']) {
+        const el = document.getElementById(id);
+        if (el) el.value = '';
+      }
+      const whSec = document.getElementById('wh-created-secret');
+      if (whSec) { whSec.textContent = ''; whSec.style.display = 'none'; }
     }
 
     document.getElementById('signout-btn').onclick = () => {

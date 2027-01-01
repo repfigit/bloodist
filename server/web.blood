@@ -548,8 +548,11 @@ priv fn handle_api(req: http.Request) -> http.Response needs { TodoStore, http.S
                 http.Answered { answer } => return move answer
             }
             try {
+                let rev_before = TodoStore.sync_rev()?
                 let l = TodoStore.create_label(input)?
-                if actor != "user" { TodoStore.tag_latest_activity(actor)? }
+                if actor != "user" && TodoStore.sync_rev()? > rev_before {
+                    TodoStore.tag_latest_activity(actor)?
+                }
                 broadcast_sync("label_created", l.id)
                 http.Response.json<Label>(201u16, l)
             } catch {
@@ -593,14 +596,28 @@ priv fn handle_api(req: http.Request) -> http.Response needs { TodoStore, http.S
             }
         }
         ROUTE_TASKS_CREATE => {
+            let idem_key = (req.header("idempotency-key") ?? "").trim()
+            if !idem_key.is_empty() {
+                let cached = try { TodoStore.get_idempotent_response("create:$idem_key")? } catch {
+                    e => return app_error_response(e)
+                }
+                if cached is .Some(body) {
+                    return http.Response.text(200u16, move body)
+                        .with_content_type("application/json; charset=utf-8")
+                }
+            }
             let input = try { req.json<CreateTaskInput>()? } catch {
                 http.Answered { answer } => return move answer
             }
             try {
                 let t = TodoStore.create_task(input)?
                 if actor != "user" { TodoStore.tag_latest_activity(actor)? }
+                let encoded = std.json.encode<TaskView>(t)
+                if !idem_key.is_empty() {
+                    TodoStore.save_idempotent_response("create:$idem_key", encoded)?
+                }
                 broadcast_sync("task_created", t.id)
-                fire_webhooks("task_created", t.id, std.json.encode<TaskView>(t))
+                fire_webhooks("task_created", t.id, encoded)
                 http.Response.json<TaskView>(201u16, t)
             } catch {
                 e => app_error_response(e)
@@ -654,12 +671,23 @@ priv fn handle_api(req: http.Request) -> http.Response needs { TodoStore, http.S
             }
         }
         ROUTE_TASKS_COMPLETE => {
+            let idem_key = (req.header("idempotency-key") ?? "").trim()
             try {
                 let id = parse_id_param(req)?
+                if !idem_key.is_empty() {
+                    if TodoStore.get_idempotent_response("complete:$id:$idem_key")? is .Some(body) {
+                        return http.Response.text(200u16, move body)
+                            .with_content_type("application/json; charset=utf-8")
+                    }
+                }
                 let t = TodoStore.complete_task(id)?
                 if actor != "user" { TodoStore.tag_latest_activity(actor)? }
+                let encoded = std.json.encode<TaskView>(t)
+                if !idem_key.is_empty() {
+                    TodoStore.save_idempotent_response("complete:$id:$idem_key", encoded)?
+                }
                 broadcast_sync("task_completed", t.id)
-                fire_webhooks("task_completed", t.id, std.json.encode<TaskView>(t))
+                fire_webhooks("task_completed", t.id, encoded)
                 http.Response.json<TaskView>(200u16, t)
             } catch {
                 e => app_error_response(e)
@@ -714,6 +742,7 @@ priv fn handle_api(req: http.Request) -> http.Response needs { TodoStore, http.S
             }
             try {
                 let summary = TodoStore.import_todoist(payload)?
+                if actor != "user" { TodoStore.tag_latest_activity(actor)? }
                 broadcast_sync("imported", summary.tasks_imported)
                 http.Response.json<ImportSummary>(200u16, summary)
             } catch {

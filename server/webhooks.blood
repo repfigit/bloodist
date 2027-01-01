@@ -112,6 +112,10 @@ pub struct WebhookDelivery {
 
 pub fn deliver_webhook_payload(d: WebhookDelivery) -> (i64, str, str) needs { http.Client } {
     let sig = sign_webhook_payload(d.secret, d.ts_ms, d.body)
+    let _ = validate_webhook_url(d.url) catch {
+        AppError.InvalidInput { message } => return (0, "blocked destination: $message", sig)
+        AppError.NotFound { .. } | AppError.Unauthorized | AppError.Storage { .. } => return (0, "blocked destination", sig)
+    }
     let attempt: i64 = 0
     let last_status: i64 = 0
     let last_err = ""

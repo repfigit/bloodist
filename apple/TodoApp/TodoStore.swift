@@ -29,9 +29,7 @@ final class TodoStore: ObservableObject {
         didSet {
             UserDefaults.standard.set(apiKey, forKey: "todo_api_key")
             api.apiKey = apiKey
-            if oldValue != apiKey {
-                clearOfflineStateForIdentityChange()
-            }
+            // Preserve offline work when rotating apiKey on the same serverURL
         }
     }
 
@@ -188,8 +186,8 @@ final class TodoStore: ObservableObject {
                         _ = try await api.executeRaw(method: op.method, path: op.path, bodyJson: op.bodyJson)
                         pendingOps.removeFirst()
                         persistCache()
-                    } catch ApiError.httpStatus(let code, _) where code == 401 || code == 403 || code == 404 {
-                        pendingOps.removeFirst()
+                    } catch ApiError.httpStatus(let code, _) where code == 403 || code == 404 {
+                        if !pendingOps.isEmpty { pendingOps.removeFirst() }
                         persistCache()
                     }
                 }

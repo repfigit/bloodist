@@ -418,6 +418,14 @@ pub struct UpdateLabelInput {
 }
 
 @derive(std.Json, Eq, Show)
+pub struct DeletedTaskBundle {
+    pub task: TaskView
+    pub external_id: str
+    pub comments: Vec<Comment>
+    pub child_ids: Vec<i64>
+}
+
+@derive(std.Json, Eq, Show)
 pub struct CreateTaskInput {
     pub content: str
     pub description: str = ""
@@ -431,6 +439,7 @@ pub struct CreateTaskInput {
     pub due_string: Option<str> = .None
     pub is_recurring: Option<bool> = .None
     pub deadline: str = ""
+    pub completed: bool = false
     pub labels: Vec<str> = []
     pub quick_add: bool = false
 }

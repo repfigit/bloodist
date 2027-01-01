@@ -705,6 +705,67 @@ test "wave 1 security regressions: agent undo/calendar blocked, actor prefix, no
         assert l2.status == 201u16
         let act_after = server.call(http.TestReq.get("/api/activity").bearer("full-secret")).json<Vec<ActivityEntry>>()?
         assert act_after.len() == act_before.len()
+        // #11: Duplicate label by agent does NOT overwrite preceding activity's actor
+        let _ = server.call(http.TestReq.post("/api/tasks").bearer("full-secret").body_json("{\"content\":\"User task\"}"))
+        let _ = server.call(http.TestReq.post("/api/labels").bearer("agent-secret").body_json("{\"name\":\"important\"}"))
+        let act_latest = server.call(http.TestReq.get("/api/activity").bearer("full-secret")).json<Vec<ActivityEntry>>()?
+        assert act_latest[0].actor == "user"
+    }
+}
+
+test "wave 2 regressions: delete+undo restores comments/subtasks, idempotency prevents dup create/complete, offline completed create" {
+    provide {
+        std.sys.Clock.Fixed,
+        std.sys.Random.Fixed,
+        std.sys.MemFs,
+        sql.sqlite.Memory,
+        http.SseHub.Memory(http.SseHubConfig {}),
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        ApiAuth.Open,
+        TodoStore.Sqlite,
+        TodoExchange("", "", "", "", "", ""),
+    } {
+        TodoStore.init()?
+        let server = http.TestServer.new()?
+
+        // #14: Delete parent task with comment & subtask, then undo -> both restored!
+        let parent = server.post_json("/api/tasks", CreateTaskInput { content: "Parent task" }).json<TaskView>()?
+        let child = server.post_json("/api/tasks", CreateTaskInput { content: "Subtask A", parent_id: parent.id }).json<TaskView>()?
+        let _ = server.post_json("/api/tasks/${parent.id}/comments", CreateCommentInput { content: "Important note" })
+        assert server.call(http.TestReq.delete("/api/tasks/${parent.id}")).status == 204u16
+        assert server.call(http.TestReq.post("/api/undo")).status == 200u16
+
+        let restored_comments = server.get("/api/tasks/${parent.id}/comments").json<Vec<Comment>>()?
+        assert restored_comments.len() == 1u64 && restored_comments[0].content == "Important note"
+        let restored_child = server.get("/api/tasks/${child.id}").json<TaskView>()?
+        assert restored_child.parent_id == parent.id
+
+        // #15: Idempotency-Key deduplicates task creation and recurring completion
+        let c1 = server.call(
+            http.TestReq.post("/api/tasks")
+                .header("Idempotency-Key", "op-create-1")
+                .body_json("{\"content\":\"Daily habit\",\"due_date\":\"2026-05-01\",\"due_string\":\"every day\",\"is_recurring\":true}"),
+        ).json<TaskView>()?
+        let c2 = server.call(
+            http.TestReq.post("/api/tasks")
+                .header("Idempotency-Key", "op-create-1")
+                .body_json("{\"content\":\"Daily habit\",\"due_date\":\"2026-05-01\",\"due_string\":\"every day\",\"is_recurring\":true}"),
+        ).json<TaskView>()?
+        assert c1.id == c2.id
+
+        let comp1 = server.call(
+            http.TestReq.post("/api/tasks/${c1.id}/complete").header("Idempotency-Key", "op-comp-1"),
+        ).json<TaskView>()?
+        let comp2 = server.call(
+            http.TestReq.post("/api/tasks/${c1.id}/complete").header("Idempotency-Key", "op-comp-1"),
+        ).json<TaskView>()?
+        assert comp1.due_date == comp2.due_date
+
+        // #16: Creating an already-completed offline task preserves completion history
+        let off = server.post_json("/api/tasks", CreateTaskInput { content: "Offline done", completed: true }).json<TaskView>()?
+        assert off.completed
+        let st = server.get("/api/stats").json<StatsSummary>()?
+        assert st.total_completed >= 2
     }
 }
 

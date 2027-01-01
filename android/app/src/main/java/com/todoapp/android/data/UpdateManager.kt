@@ -22,7 +22,12 @@ object UpdateManager {
         baseUrl: String,
         apkPath: String,
         apiKey: String,
+        expectedSha256: String = "",
     ): Result<Unit> = runCatching {
+        val cleanExpected = expectedSha256.trim().lowercase()
+        if (cleanExpected.length != 64 || !cleanExpected.all { it in "0123456789abcdef" }) {
+            throw IOException("Missing or invalid apk_sha256 digest from server")
+        }
         val url = baseUrl.trim().trimEnd('/') + apkPath
         val apkFile = withContext(Dispatchers.IO) {
             val dir = File(context.cacheDir, "updates").apply { mkdirs() }
@@ -32,7 +37,22 @@ object UpdateManager {
             client.newCall(rb.build()).execute().use { resp ->
                 if (!resp.isSuccessful) throw IOException("Download failed: HTTP ${resp.code}")
                 val body = resp.body ?: throw IOException("Empty APK body")
-                out.outputStream().use { os -> body.byteStream().copyTo(os) }
+                val digest = java.security.MessageDigest.getInstance("SHA-256")
+                out.outputStream().use { os ->
+                    val buf = ByteArray(16384)
+                    val ins = body.byteStream()
+                    while (true) {
+                        val n = ins.read(buf)
+                        if (n <= 0) break
+                        digest.update(buf, 0, n)
+                        os.write(buf, 0, n)
+                    }
+                }
+                val actualSha = digest.digest().joinToString("") { "%02x".format(it) }
+                if (actualSha != cleanExpected) {
+                    out.delete()
+                    throw IOException("APK SHA-256 mismatch (expected ${cleanExpected.take(12)}…, got ${actualSha.take(12)}…)")
+                }
             }
             out
         }

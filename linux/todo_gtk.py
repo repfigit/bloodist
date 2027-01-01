@@ -249,10 +249,11 @@ def self_update_from_server(cfg: dict) -> tuple[bool, str]:
     if len(new_bytes) < 1000:
         return False, "Downloaded script looked truncated"
 
-    if expected_sha:
-        actual_sha = hashlib.sha256(new_bytes).hexdigest().lower()
-        if actual_sha != expected_sha:
-            return False, f"SHA-256 mismatch (expected {expected_sha[:12]}…, got {actual_sha[:12]}…)"
+    if len(expected_sha) != 64 or not all(c in "0123456789abcdef" for c in expected_sha):
+        return False, "Server did not provide a valid 64-hex SHA-256 digest (linux_sha256)"
+    actual_sha = hashlib.sha256(new_bytes).hexdigest().lower()
+    if actual_sha != expected_sha:
+        return False, f"SHA-256 mismatch (expected {expected_sha[:12]}…, got {actual_sha[:12]}…)"
 
     # Validate Python syntax before swapping
     compile(new_bytes.decode("utf-8"), target_path, "exec")
@@ -964,9 +965,19 @@ class TodoWindow(Adw.ApplicationWindow):
         if not task.get("is_recurring"):
             task["completed"] = not task.get("completed")
         if tid < 0:
-            if action == "complete":
-                self.snap["tasks"] = [t for t in self.snap["tasks"] if int(t["id"]) != tid]
-                self.db.remove_ops_for_local_task(tid)
+            # Preserve offline-created task and mark its queued creation payload completed=true/false
+            for op_id, method, path, body_json, local_id in self.db.pending_ops():
+                if local_id == tid and method == "POST" and path == "/api/tasks" and body_json:
+                    try:
+                        payload = json.loads(body_json)
+                        payload["completed"] = (action == "complete")
+                        self.db.conn.execute(
+                            "UPDATE pending_ops SET body_json = ? WHERE id = ?",
+                            (json.dumps(payload), op_id),
+                        )
+                        self.db.conn.commit()
+                    except Exception:
+                        pass
             self.db.save_snapshot(self.snap)
             self._render_all()
             return
@@ -1621,19 +1632,17 @@ class TodoWindow(Adw.ApplicationWindow):
         def on_save(*_):
             new_url = url_e.get_text().strip().rstrip("/")
             new_key = key_e.get_text().strip()
-            identity_changed = (
-                new_url != self.cfg.get("server_url", "").strip().rstrip("/")
-                or new_key != self.cfg.get("api_key", "").strip()
-            )
+            server_changed = new_url != self.cfg.get("server_url", "").strip().rstrip("/")
             self.cfg["server_url"] = new_url
             self.cfg["api_key"] = new_key
             save_config(self.cfg)
-            if identity_changed:
-                # Partition offline state on server/credential change to prevent cross-server/scope replay
-                for op_id, *_ in self.db.pending_ops():
-                    self.db.remove_op(op_id)
-                self.snap = {"today": date.today().isoformat(), "projects": [], "labels": [], "tasks": []}
-                self.db.save_snapshot(self.snap)
+            if server_changed:
+                # Clear outbox/cache only when switching servers (preserve offline work on same-server key rotation)
+                with self.sync_lock:
+                    for op_id, *_ in self.db.pending_ops():
+                        self.db.remove_op(op_id)
+                    self.snap = {"today": date.today().isoformat(), "projects": [], "labels": [], "tasks": []}
+                    self.db.save_snapshot(self.snap)
                 self._render_all()
             fb.set_text("Testing connection…")
 
@@ -1672,9 +1681,10 @@ class TodoWindow(Adw.ApplicationWindow):
                         self.client.request(method, path, body_json if body_json else None)
                         self.db.remove_op(op_id)
                     except urllib.error.HTTPError as he:
-                        if he.code in (401, 403, 404):
+                        if he.code in (403, 404):
                             self.db.remove_op(op_id)
                         else:
+                            # Preserve pending ops on 401/5xx so user can rotate credentials without data loss
                             raise
                 snap = self.client.request("GET", "/api/sync")
                 if isinstance(snap, dict):

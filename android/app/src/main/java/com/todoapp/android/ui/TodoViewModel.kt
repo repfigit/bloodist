@@ -181,6 +181,7 @@ class TodoViewModel(app: Application) : AndroidViewModel(app) {
                 baseUrl = repo.serverUrl(),
                 apkPath = info.apkUrl,
                 apiKey = repo.apiKey(),
+                expectedSha256 = info.apkSha256,
             ).onSuccess {
                 onResult?.invoke("Installer launched")
             }.onFailure { e ->

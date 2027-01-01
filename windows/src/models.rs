@@ -146,6 +146,8 @@ pub struct AppVersionResponse {
     pub windows_version: String,
     #[serde(default)]
     pub windows_url: String,
+    #[serde(default)]
+    pub windows_sha256: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

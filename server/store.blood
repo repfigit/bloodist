@@ -82,6 +82,9 @@ pub service TodoStore {
     fn update_webhook(id: i64, input: UpdateWebhookInput) -> WebhookView fails { AppError }
     fn delete_webhook(id: i64) fails { AppError }
     fn record_webhook_delivery(id: i64, status: i64, err: str, ts_ms: i64) fails { AppError }
+    fn get_idempotent_response(key: str) -> Option<str> fails { AppError }
+    fn save_idempotent_response(key: str, response_json: str) fails { AppError }
+    fn sync_rev() -> i64 fails { AppError }
 }
 
 priv fn storage_err(e: sql.Error) -> AppError {
@@ -719,6 +722,12 @@ CREATE TABLE IF NOT EXISTS webhooks (
     last_status INTEGER NOT NULL DEFAULT 0,
     last_error TEXT NOT NULL DEFAULT '',
     last_fired_at INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS idempotency_keys (
+    key TEXT PRIMARY KEY,
+    response_json TEXT NOT NULL,
     created_at INTEGER NOT NULL
 );
 
@@ -1390,6 +1399,29 @@ CREATE INDEX IF NOT EXISTS idx_completions_at ON task_completions(completed_at);
         if !labels_list.is_empty() {
             set_task_labels(new_id, labels_list.view_of())?
         }
+        if input.completed {
+            record_completion(new_id, content, due_date, ts)?
+            if recurring_val && !due_string.is_empty() {
+                let next_due = next_recurring_date(due_string, due_date, today)
+                try {
+                    let _ = sql.exec(
+                        "UPDATE tasks SET due_date = ?, completed = 0, completed_at = 0, updated_at = ?, rev = ? WHERE id = ?",
+                        [sql.text(next_due), sql.int(ts), sql.int(rev), sql.int(new_id)],
+                    )?
+                } catch {
+                    e => fail storage_err(e)
+                }
+            } else {
+                try {
+                    let _ = sql.exec(
+                        "UPDATE tasks SET completed = 1, completed_at = ?, updated_at = ?, rev = ? WHERE id = ?",
+                        [sql.int(ts), sql.int(ts), sql.int(rev), sql.int(new_id)],
+                    )?
+                } catch {
+                    e => fail storage_err(e)
+                }
+            }
+        }
         let created = select_task_view(new_id)?
         record_activity(
             ActivityRecord {
@@ -1619,6 +1651,30 @@ CREATE INDEX IF NOT EXISTS idx_completions_at ON task_completions(completed_at);
 
     fn delete_task(id: i64) fails { AppError } {
         let before = select_task_view(id)?
+        let before_row = select_task_row(id)?
+        let comments = try {
+            sql.query_as<Comment>(
+                "SELECT id, task_id, content, created_at FROM comments WHERE task_id = ? ORDER BY id ASC",
+                [sql.int(id)],
+            )?
+        } catch {
+            e => fail storage_err(e)
+        }
+        let child_rows = try {
+            sql.query_as<IdRow>("SELECT id FROM tasks WHERE parent_id = ? ORDER BY id ASC", [sql.int(id)])?
+        } catch {
+            e => fail storage_err(e)
+        }
+        let child_ids: Vec<i64> = []
+        for cr in child_rows {
+            child_ids.push(cr.id)
+        }
+        let bundle = DeletedTaskBundle {
+            task: before.clone(),
+            external_id: before_row.external_id.clone(),
+            comments: move comments,
+            child_ids: move child_ids,
+        }
         let ts = now_ms()
         let rev = bump_sync_rev()?
         let affected = try {
@@ -1641,7 +1697,7 @@ CREATE INDEX IF NOT EXISTS idx_completions_at ON task_completions(completed_at);
                 entity_id: id,
                 action: "task_deleted",
                 summary: "Deleted \"${before.content}\"",
-                before_json: std.json.encode<TaskView>(before),
+                before_json: std.json.encode<DeletedTaskBundle>(bundle),
                 after_json: "",
                 ts,
             },
@@ -1995,14 +2051,27 @@ CREATE INDEX IF NOT EXISTS idx_completions_at ON task_completions(completed_at);
                 set_task_labels(entry.entity_id, prev.labels.view_of())?
             }
             "task_deleted" => {
-                let prev = std.json.decode<TaskView>(entry.before_json) catch {
-                    std.json.Bad { .. } => fail .Storage { message: "corrupt undo snapshot for deleted task ${entry.entity_id}" }
+                let bundle_opt: Option<DeletedTaskBundle> = try {
+                    .Some(std.json.decode<DeletedTaskBundle>(entry.before_json)?)
+                } catch {
+                    std.json.Bad { .. } => .None
+                }
+                let (prev, ext_id, comments_to_restore, children_to_restore) = match bundle_opt {
+                    .Some(b) => (b.task, b.external_id, b.comments, b.child_ids)
+                    .None => {
+                        let legacy = std.json.decode<TaskView>(entry.before_json) catch {
+                            std.json.Bad { .. } => fail .Storage { message: "corrupt undo snapshot for deleted task ${entry.entity_id}" }
+                        }
+                        let empty_comments: Vec<Comment> = []
+                        let empty_children: Vec<i64> = []
+                        (legacy, "", move empty_comments, move empty_children)
+                    }
                 }
                 let rec_i: i64 = if prev.is_recurring { 1 } else { 0 }
                 let comp_i: i64 = if prev.completed { 1 } else { 0 }
                 try {
                     let _ = sql.exec(
-                        "INSERT OR REPLACE INTO tasks(id, project_id, section_id, parent_id, content, description, priority, due_date, due_time, duration_mins, due_string, is_recurring, deadline, completed, completed_at, sort_order, external_id, created_at, updated_at, rev) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?)",
+                        "INSERT OR REPLACE INTO tasks(id, project_id, section_id, parent_id, content, description, priority, due_date, due_time, duration_mins, due_string, is_recurring, deadline, completed, completed_at, sort_order, external_id, created_at, updated_at, rev) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                         [
                             sql.int(prev.id),
                             sql.int(prev.project_id),
@@ -2020,11 +2089,24 @@ CREATE INDEX IF NOT EXISTS idx_completions_at ON task_completions(completed_at);
                             sql.int(comp_i),
                             sql.int(prev.completed_at),
                             sql.int(prev.sort_order),
+                            sql.text(ext_id),
                             sql.int(prev.created_at),
                             sql.int(ts),
                             sql.int(rev),
                         ],
                     )?
+                    for c in comments_to_restore {
+                        let _ = sql.exec(
+                            "INSERT OR REPLACE INTO comments(id, task_id, content, created_at) VALUES(?, ?, ?, ?)",
+                            [sql.int(c.id), sql.int(prev.id), sql.text(c.content), sql.int(c.created_at)],
+                        )?
+                    }
+                    for cid in children_to_restore {
+                        let _ = sql.exec(
+                            "UPDATE tasks SET parent_id = ?, rev = ? WHERE id = ?",
+                            [sql.int(prev.id), sql.int(rev), sql.int(cid)],
+                        )?
+                    }
                 } catch {
                     e => fail storage_err(e)
                 }
@@ -2567,5 +2649,41 @@ CREATE INDEX IF NOT EXISTS idx_completions_at ON task_completions(completed_at);
         } catch {
             e => fail storage_err(e)
         }
+    }
+
+    fn get_idempotent_response(key: str) -> Option<str> fails { AppError } {
+        let trimmed = key.trim()
+        if trimmed.is_empty() {
+            return .None
+        }
+        let rows = try {
+            sql.query_as<SettingValRow>(
+                "SELECT response_json AS val FROM idempotency_keys WHERE key = ? LIMIT 1",
+                [sql.text(trimmed)],
+            )?
+        } catch {
+            e => fail storage_err(e)
+        }
+        if rows.is_empty() { .None } else { .Some(rows[0].val.clone()) }
+    }
+
+    fn save_idempotent_response(key: str, response_json: str) fails { AppError } {
+        let trimmed = key.trim()
+        if trimmed.is_empty() || trimmed.len() > 128u64 {
+            return
+        }
+        let ts = now_ms()
+        try {
+            let _ = sql.exec(
+                "INSERT OR IGNORE INTO idempotency_keys(key, response_json, created_at) VALUES(?, ?, ?)",
+                [sql.text(trimmed), sql.text(response_json), sql.int(ts)],
+            )?
+        } catch {
+            e => fail storage_err(e)
+        }
+    }
+
+    fn sync_rev() -> i64 fails { AppError } {
+        current_sync_rev()?
     }
 }
