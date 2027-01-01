@@ -387,6 +387,7 @@ final class TodoStore: ObservableObject {
             return
         }
         persistCache()
+        let reqOrigin = serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
         do {
             _ = try await api.executeRaw(method: "DELETE", path: "/api/tasks/\(task.id)", bodyJson: "")
             await syncNow()
@@ -402,7 +403,7 @@ final class TodoStore: ObservableObject {
                     bodyJson: "",
                     localTaskId: 0,
                     createdAt: Int64(Date().timeIntervalSince1970 * 1000),
-                    origin: serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
+                    origin: reqOrigin
                 )
             )
             persistCache()

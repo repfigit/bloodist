@@ -716,6 +716,12 @@ impl TodoWindowsApp {
             let cfg = shared.lock().unwrap().config.clone();
             match api.request_raw(&cfg, &m, &path, &body) {
                 Ok(_) => run_sync_bg(shared, disk, api, ctx),
+                Err(e) if e.contains("HTTP 401") || e.contains("HTTP 403") => {
+                    if let Ok(mut st) = shared.lock() {
+                        st.offline_msg = Some(format!("Action denied ({})", e));
+                    }
+                    run_sync_bg(shared, disk, api, ctx);
+                }
                 Err(_) => {
                     let mut st = shared.lock().unwrap();
                     st.cache.pending_ops.push(PendingOp {

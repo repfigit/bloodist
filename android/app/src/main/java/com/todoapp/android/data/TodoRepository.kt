@@ -414,16 +414,21 @@ class TodoRepository(context: Context) {
     suspend fun deleteLabel(id: Long): Result<Unit> = runCatching {
         dao.deleteLabel(id)
         if (id < 0) return@runCatching
+        val reqOrigin = serverUrl()
         try {
             api.deleteLabel(id)
             sync()
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            if (isTerminalAuthError(e)) {
+                sync()
+                throw e
+            }
             dao.enqueueOp(
                 PendingOpEntity(
                     method = "DELETE",
                     path = "/api/labels/$id",
                     bodyJson = "",
-                    origin = serverUrl(),
+                    origin = reqOrigin,
                     createdAt = System.currentTimeMillis(),
                 ),
             )
