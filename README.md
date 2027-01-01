@@ -324,6 +324,14 @@ bloodist/
 └── LICENSE          # MIT
 ```
 
+## Privacy & Zero Telemetry
+
+Bloodist runs 100% on hardware you control with **zero cloud accounts, zero tracking cookies, zero external font CDNs, and zero analytics or telemetry**. The embedded Web UI uses browser `localStorage` only to remember your optional bearer token and your local dismissal choice for the optional 14-day GitHub star banner. See [SECURITY.md](SECURITY.md) for deployment security guidance.
+
+## Trademarks & Non-Affiliation
+
+Bloodist is an independent open-source project and is **not affiliated with, endorsed by, or sponsored by** Doist Inc. (Todoist), Anomaly (Blood), or Tailscale Inc. All third-party product names, logos, and trademarks are the property of their respective owners and are referenced solely for compatibility and interoperability.
+
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT — see [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

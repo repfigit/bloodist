@@ -766,6 +766,13 @@ test "wave 2 regressions: delete+undo restores comments/subtasks, idempotency pr
         assert off.completed
         let st = server.get("/api/stats").json<StatsSummary>()?
         assert st.total_completed >= 2
+
+        // Security headers present on HTML index and JSON API
+        let idx = server.get("/")
+        assert idx.status == 200u16
+        assert idx.header("x-content-type-options") == .Some("nosniff")
+        assert idx.header("x-frame-options") == .Some("DENY")
+        assert idx.header("referrer-policy") == .Some("no-referrer")
     }
 }
 

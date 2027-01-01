@@ -86,6 +86,13 @@ pub layer ApiAuth.Tokens(full_token: str, agent_token: str, readonly_token: str)
     fn readonly_token() -> str { readonly_token.clone() }
 }
 
+priv fn with_security_headers(move resp: http.Response) -> http.Response {
+    resp.with_header("X-Content-Type-Options", "nosniff")
+        .with_header("X-Frame-Options", "DENY")
+        .with_header("Referrer-Policy", "no-referrer")
+        .with_header("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+}
+
 priv fn app_error_response(err: AppError) -> http.Response {
     match err {
         .InvalidInput { message } => http.Response.error_json(400u16, "invalid_input", message)
@@ -892,14 +899,16 @@ pub layer TodoExchange(apk_path: str, linux_dir: str, apple_dir: str, windows_di
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         if req.match_status == 405u16 {
-            return .Reply(http.Response.wrong_method_json(req.allow))
+            return .Reply(with_security_headers(move http.Response.wrong_method_json(req.allow)))
         }
         if req.match_status == 404u16 {
-            return .Reply(http.Response.error_json(404u16, "not_found", "route not found"))
+            return .Reply(with_security_headers(move http.Response.error_json(404u16, "not_found", "route not found")))
         }
         if req.route_id() == ROUTE_INDEX {
             return .Reply(
-                http.Response.text(200u16, index_html()).with_content_type("text/html; charset=utf-8"),
+                with_security_headers(
+                    move http.Response.text(200u16, index_html()).with_content_type("text/html; charset=utf-8"),
+                ),
             )
         }
         if req.route_id() == ROUTE_FAVICON_SVG || req.route_id() == ROUTE_FAVICON_ICO {
@@ -1022,15 +1031,17 @@ pub layer TodoExchange(apk_path: str, linux_dir: str, apple_dir: str, windows_di
                 || !ApiAuth.agent_token().is_empty()
                 || !ApiAuth.readonly_token().is_empty()
             return .Reply(
-                http.Response.json<HealthStatus>(
-                    200u16,
-                    HealthStatus {
-                        ok: true,
-                        app: "bloodist",
-                        db: "bsqlite",
-                        sse: http.SseHub.is_active(),
-                        auth_required: auth_on,
-                    },
+                with_security_headers(
+                    move http.Response.json<HealthStatus>(
+                        200u16,
+                        HealthStatus {
+                            ok: true,
+                            app: "bloodist",
+                            db: "bsqlite",
+                            sse: http.SseHub.is_active(),
+                            auth_required: auth_on,
+                        },
+                    ),
                 ),
             )
         }
@@ -1038,7 +1049,7 @@ pub layer TodoExchange(apk_path: str, linux_dir: str, apple_dir: str, windows_di
             let _ = try {
                 check_auth(req, true)?
             } catch {
-                e => return .Reply(app_error_response(e))
+                e => return .Reply(with_security_headers(move app_error_response(e)))
             }
             let _ = http.SseHub.subscribe(meta.conn_id, SYNC_TOPIC)
             let _ = http.SseHub.push_to(
@@ -1051,7 +1062,7 @@ pub layer TodoExchange(apk_path: str, linux_dir: str, apple_dir: str, windows_di
                 flight: http.FlightId.new(meta.request_id),
             }
         }
-        .Reply(handle_api(req))
+        .Reply(with_security_headers(move handle_api(req)))
     }
 
     fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
