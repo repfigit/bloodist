@@ -57,6 +57,9 @@ interface TodoDao {
     @Query("UPDATE pending_ops SET bodyJson = :bodyJson WHERE localTaskId = :localId AND method = 'POST'")
     suspend fun updatePendingCreatePayload(localId: Long, bodyJson: String)
 
+    @Query("UPDATE pending_ops SET origin = 'quarantined:403' WHERE opId = :opId")
+    suspend fun quarantineOp(opId: Long)
+
     @Query("DELETE FROM projects")
     suspend fun clearProjects()
 

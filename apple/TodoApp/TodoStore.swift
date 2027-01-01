@@ -194,6 +194,11 @@ final class TodoStore: ObservableObject {
                     } catch ApiError.httpStatus(404, _) {
                         pendingOps.removeAll { $0.id == op.id }
                         persistCache()
+                    } catch ApiError.httpStatus(let code, _) where op.method == "DELETE" && (code == 401 || code == 403) {
+                        if let idx = pendingOps.firstIndex(where: { $0.id == op.id }) {
+                            pendingOps[idx].origin = "quarantined:403"
+                            persistCache()
+                        }
                     }
                 }
                 if myGen != syncGen { continue }

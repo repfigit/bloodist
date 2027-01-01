@@ -1720,6 +1720,9 @@ class TodoWindow(Adw.ApplicationWindow):
                     except urllib.error.HTTPError as he:
                         if he.code == 404:
                             self.db.remove_op(op_id)
+                        elif he.code in (401, 403) and method == "DELETE":
+                            with self.db.lock, self.db._conn() as con:
+                                con.execute("UPDATE pending_ops SET origin = 'quarantined:403' WHERE op_id = ?", (op_id,))
                         else:
                             # Preserve pending ops on 401/403/5xx so user never loses offline work
                             raise

@@ -874,6 +874,7 @@ fn run_sync_bg(
 
         let mut flush_err: Option<String> = None;
         let mut completed_indices: Vec<usize> = Vec::new();
+        let mut quarantine_indices: Vec<usize> = Vec::new();
         for (idx, op) in pending.iter().enumerate() {
             if op.origin != cur_origin || cur_origin.is_empty() {
                 continue;
@@ -884,15 +885,23 @@ fn run_sync_bg(
             match api.request_raw(&cfg, &op.method, &op.path, &op.body_json) {
                 Ok(_) => completed_indices.push(idx),
                 Err(e) if e.contains("HTTP 404") => completed_indices.push(idx),
+                Err(e) if op.method == "DELETE" && (e.contains("HTTP 401") || e.contains("HTTP 403")) => {
+                    quarantine_indices.push(idx);
+                }
                 Err(e) => {
                     flush_err = Some(e);
                     break;
                 }
             }
         }
-        if !completed_indices.is_empty() {
+        if !completed_indices.is_empty() || !quarantine_indices.is_empty() {
             let mut st = shared.lock().unwrap();
             if st.identity_gen == gen {
+                for &idx in &quarantine_indices {
+                    if idx < st.cache.pending_ops.len() {
+                        st.cache.pending_ops[idx].origin = "quarantined:403".to_string();
+                    }
+                }
                 for &idx in completed_indices.iter().rev() {
                     if idx < st.cache.pending_ops.len() {
                         st.cache.pending_ops.remove(idx);

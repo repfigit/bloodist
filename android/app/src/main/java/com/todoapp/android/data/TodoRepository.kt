@@ -88,6 +88,9 @@ class TodoRepository(context: Context) {
                     // Drop 404 (already deleted); preserve pending ops on 401/403/5xx so offline work is never silently lost
                     if (e.message?.contains("HTTP 404") == true) {
                         dao.removeOp(op.opId)
+                    } else if (op.method == "DELETE" && isTerminalAuthError(e)) {
+                        // Quarantine denied DELETE so elevated credentials never silently replay it
+                        dao.quarantineOp(op.opId)
                     } else {
                         if (!fromWorker && !isTerminalAuthError(e)) {
                             SyncWorker.enqueueOnConnect(appContext)
