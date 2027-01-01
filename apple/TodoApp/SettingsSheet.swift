@@ -3,6 +3,7 @@ import SwiftUI
 struct SettingsSheet: View {
     @ObservedObject var store: TodoStore
     @Environment(\.dismiss) private var dismiss
+    @AppStorage("appTheme") private var appTheme: String = "system"
 
     @State private var urlInput: String = ""
     @State private var keyInput: String = ""
@@ -25,6 +26,15 @@ struct SettingsSheet: View {
                         feedback = "Testing…"
                         Task { feedback = await store.testConnection() }
                     }
+                }
+
+                Section("Appearance") {
+                    Picker("Theme", selection: $appTheme) {
+                        Text("System").tag("system")
+                        Text("Light").tag("light")
+                        Text("Dark").tag("dark")
+                    }
+                    .pickerStyle(.segmented)
                 }
 
                 Section("Sync & Notifications") {

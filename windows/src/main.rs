@@ -115,16 +115,20 @@ struct TodoWindowsApp {
     edit_lbl_color: String,
 }
 
+fn apply_egui_theme(ctx: &egui::Context, mode: &str) {
+    let pref = match mode.trim().to_ascii_lowercase().as_str() {
+        "light" => egui::ThemePreference::Light,
+        "dark" => egui::ThemePreference::Dark,
+        _ => egui::ThemePreference::System,
+    };
+    ctx.set_theme(pref);
+}
+
 impl TodoWindowsApp {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        let mut visuals = egui::Visuals::dark();
-        visuals.panel_fill = Color32::from_rgb(0x11, 0x13, 0x18);
-        visuals.window_fill = Color32::from_rgb(0x18, 0x1C, 0x26);
-        visuals.selection.bg_fill = ACCENT.linear_multiply(0.35);
-        cc.egui_ctx.set_visuals(visuals);
-
         let disk = Arc::new(DiskStore::new());
         let mut config = disk.load_config();
+        apply_egui_theme(&cc.egui_ctx, &config.theme);
         let now_secs = chrono::Utc::now().timestamp();
         if config.star_prompt_first_seen == 0 {
             config.star_prompt_first_seen = now_secs;
@@ -747,9 +751,10 @@ impl TodoWindowsApp {
         sub_done: usize,
         sub_total: usize,
     ) {
+        let is_dark = ui.visuals().dark_mode;
         let frame = egui::Frame::NONE
-            .fill(Color32::from_rgb(0x1B, 0x1F, 0x2B))
-            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(0x2A, 0x31, 0x42)))
+            .fill(if is_dark { Color32::from_rgb(0x1B, 0x1F, 0x2B) } else { Color32::from_rgb(0xFF, 0xFF, 0xFF) })
+            .stroke(Stroke::new(1.0_f32, if is_dark { Color32::from_rgb(0x2A, 0x31, 0x42) } else { Color32::from_rgb(0xD9, 0xE0, 0xEC) }))
             .corner_radius(CornerRadius::same(9))
             .inner_margin(egui::Margin::symmetric(11, 9));
 
@@ -2059,6 +2064,19 @@ impl eframe::App for TodoWindowsApp {
                             .password(true)
                             .desired_width(f32::INFINITY),
                     );
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label("Theme:");
+                        let cur_theme = self.shared.lock().unwrap().config.theme.clone();
+                        for (val, lbl) in [("system", "System"), ("light", "Light"), ("dark", "Dark")] {
+                            if ui.selectable_label(cur_theme == val, lbl).clicked() {
+                                let mut st = self.shared.lock().unwrap();
+                                st.config.theme = val.to_string();
+                                self.disk.save_config(&st.config);
+                                apply_egui_theme(ctx, val);
+                            }
+                        }
+                    });
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
                         if ui.button("Save & Test").clicked() {

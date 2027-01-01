@@ -112,7 +112,12 @@ private val LABEL_COLORS = listOf(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun TodoAppScreen(vm: TodoViewModel, quickAddSignal: Int = 0) {
+fun TodoAppScreen(
+    vm: TodoViewModel,
+    quickAddSignal: Int = 0,
+    themeMode: String = "system",
+    onThemeChange: (String) -> Unit = {},
+) {
     val projects by vm.projects.collectAsState()
     val labels by vm.labels.collectAsState()
     val tasks by vm.tasks.collectAsState()
@@ -718,6 +723,8 @@ fun TodoAppScreen(vm: TodoViewModel, quickAddSignal: Int = 0) {
         SettingsDialog(
             initialUrl = vm.repo.serverUrl(),
             initialKey = vm.repo.apiKey(),
+            themeMode = themeMode,
+            onThemeChange = onThemeChange,
             onDismiss = { showSettings = false },
             onSave = { url, key, cb -> vm.saveSettings(url, key, cb) },
             onCheckUpdate = { cb -> vm.checkForUpdate(silent = false, onResult = cb) },
@@ -1601,6 +1608,8 @@ private fun ManageLabelsDialog(
 private fun SettingsDialog(
     initialUrl: String,
     initialKey: String,
+    themeMode: String,
+    onThemeChange: (String) -> Unit,
     onDismiss: () -> Unit,
     onSave: (String, String, (String) -> Unit) -> Unit,
     onCheckUpdate: ((String) -> Unit) -> Unit,
@@ -1631,6 +1640,19 @@ private fun SettingsDialog(
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("Theme", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    listOf("system" to "System", "light" to "Light", "dark" to "Dark").forEach { (id, label) ->
+                        FilterChip(
+                            selected = themeMode == id,
+                            onClick = { onThemeChange(id) },
+                            label = { Text(label, fontSize = 12.sp) },
+                        )
+                    }
+                }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedButton(onClick = { result = "Checking…"; onCheckUpdate { result = it } }) {
                         Icon(Icons.Default.SystemUpdate, null, modifier = Modifier.size(16.dp))

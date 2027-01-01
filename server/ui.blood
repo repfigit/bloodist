@@ -34,6 +34,46 @@ pub fn index_html() -> str {
       --ok: #22c55e;
       --overdue: #f87171;
     }
+    :root[data-theme="light"] {
+      --bg: #f6f7fa;
+      --sidebar: #eef1f6;
+      --panel: #ffffff;
+      --panel-2: #f1f4f9;
+      --border: #d9e0ec;
+      --text: #161b26;
+      --muted: #5a657b;
+      --accent: #de4c4a;
+      --accent-hover: #c93d3b;
+      --ok: #16a34a;
+      --overdue: #dc2626;
+    }
+    @media (prefers-color-scheme: light) {
+      :root[data-theme="system"] {
+        --bg: #f6f7fa;
+        --sidebar: #eef1f6;
+        --panel: #ffffff;
+        --panel-2: #f1f4f9;
+        --border: #d9e0ec;
+        --text: #161b26;
+        --muted: #5a657b;
+        --accent: #de4c4a;
+        --accent-hover: #c93d3b;
+        --ok: #16a34a;
+        --overdue: #dc2626;
+      }
+    }
+    :root[data-theme="light"] .nav-btn.active { color: #b91c1c; }
+    :root[data-theme="light"] .chip.today { color: #15803d; }
+    :root[data-theme="light"] .chip.label { color: #6d28d9; }
+    :root[data-theme="light"] .chip.deadline { color: #b45309; }
+    :root[data-theme="light"] .toast { background: #ecfdf5; color: #166534; }
+    @media (prefers-color-scheme: light) {
+      :root[data-theme="system"] .nav-btn.active { color: #b91c1c; }
+      :root[data-theme="system"] .chip.today { color: #15803d; }
+      :root[data-theme="system"] .chip.label { color: #6d28d9; }
+      :root[data-theme="system"] .chip.deadline { color: #b45309; }
+      :root[data-theme="system"] .toast { background: #ecfdf5; color: #166534; }
+    }
     * { box-sizing: border-box; }
     body {
       margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
@@ -270,6 +310,7 @@ pub fn index_html() -> str {
       <div id="filter-nav"></div>
 
       <div style="margin-top:auto;padding-top:14px;border-top:1px solid var(--border);display:grid;gap:4px">
+        <button class="nav-btn" id="theme-btn" title="Cycle theme: System / Light / Dark"><span class="nav-left">🌓 <span class="nav-name" id="theme-label">Theme: System</span></span></button>
         <button class="nav-btn" id="activity-btn"><span class="nav-left">🕒 <span class="nav-name">Activity &amp; Undo</span></span></button>
         <button class="nav-btn" id="calendar-btn"><span class="nav-left">📆 <span class="nav-name">Calendar Feed (.ics)</span></span></button>
         <button class="nav-btn" id="webhooks-btn"><span class="nav-left">🪝 <span class="nav-name">Webhooks</span></span></button>
@@ -1839,6 +1880,26 @@ pub fn index_html() -> str {
         banner.classList.remove('show');
       };
     }
+
+    function applyTheme(mode) {
+      const valid = ['system', 'light', 'dark'].includes(mode) ? mode : 'system';
+      document.documentElement.dataset.theme = valid;
+      localStorage.setItem('bloodist_theme', valid);
+      const lbl = document.getElementById('theme-label');
+      const btn = document.getElementById('theme-btn');
+      if (lbl && btn) {
+        const icon = valid === 'light' ? '☀️' : valid === 'dark' ? '🌙' : '🌓';
+        const cap = valid[0].toUpperCase() + valid.slice(1);
+        lbl.textContent = 'Theme: ' + cap;
+        btn.querySelector('.nav-left').firstChild.textContent = icon + ' ';
+      }
+    }
+    document.getElementById('theme-btn').onclick = () => {
+      const cur = localStorage.getItem('bloodist_theme') || 'system';
+      const next = cur === 'system' ? 'light' : cur === 'light' ? 'dark' : 'system';
+      applyTheme(next);
+    };
+    applyTheme(localStorage.getItem('bloodist_theme') || 'system');
 
     initStarPrompt();
     updateAuthUi();

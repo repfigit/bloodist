@@ -24,7 +24,7 @@ from gi.repository import Adw, Gdk, Gio, GLib, Gtk  # noqa: E402
 
 
 APP_ID = "com.todoapp.linux"
-APP_VERSION = "0.4.3"
+APP_VERSION = "0.4.4"
 REPO_URL = "https://github.com/repfigit/bloodist"
 STAR_PROMPT_PERIOD_SECS = 14 * 24 * 60 * 60
 CONFIG_DIR = os.path.expanduser("~/.config/todo-app")
@@ -299,6 +299,7 @@ class TodoWindow(Adw.ApplicationWindow):
         self._sse_resp = None
         self._stop_event = threading.Event()
 
+        self._apply_theme(self.cfg.get("theme", "system"))
         self._install_css()
         self._build_ui()
         self._render_all()
@@ -308,6 +309,16 @@ class TodoWindow(Adw.ApplicationWindow):
         threading.Thread(target=self._check_update_bg, daemon=True).start()
         threading.Thread(target=self._sse_loop, daemon=True).start()
         GLib.timeout_add_seconds(30, self._periodic_sync)
+
+    def _apply_theme(self, mode: str) -> None:
+        sm = Adw.StyleManager.get_default()
+        m = (mode or "system").strip().lower()
+        if m == "light":
+            sm.set_color_scheme(Adw.ColorScheme.FORCE_LIGHT)
+        elif m == "dark":
+            sm.set_color_scheme(Adw.ColorScheme.FORCE_DARK)
+        else:
+            sm.set_color_scheme(Adw.ColorScheme.DEFAULT)
 
     def _install_css(self):
         css = b"""
@@ -1646,6 +1657,19 @@ class TodoWindow(Adw.ApplicationWindow):
         url_e = Gtk.Entry(text=self.cfg.get("server_url", "http://127.0.0.1:8095"))
         key_e = Gtk.PasswordEntry()
         key_e.set_text(self.cfg.get("api_key", ""))
+        theme_options = [("system", "System"), ("light", "Light"), ("dark", "Dark")]
+        theme_dd = Gtk.DropDown.new_from_strings([lbl for _, lbl in theme_options])
+        cur_theme = (self.cfg.get("theme") or "system").lower()
+        theme_dd.set_selected(next((i for i, (k, _) in enumerate(theme_options) if k == cur_theme), 0))
+        def _on_theme_changed(dd, _pspec):
+            chosen = theme_options[dd.get_selected()][0]
+            self.cfg["theme"] = chosen
+            save_config(self.cfg)
+            self._apply_theme(chosen)
+        theme_dd.connect("notify::selected", _on_theme_changed)
+        theme_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        theme_row.append(Gtk.Label(label="Theme", xalign=0, hexpand=True))
+        theme_row.append(theme_dd)
         fb = Gtk.Label(label="", xalign=0, wrap=True)
         fb.add_css_class("muted-text")
 
@@ -1661,6 +1685,7 @@ class TodoWindow(Adw.ApplicationWindow):
         form.append(url_e)
         form.append(Gtk.Label(label="API Key (optional)", xalign=0))
         form.append(key_e)
+        form.append(theme_row)
         form.append(upd_row)
         form.append(fb)
         box.append(form)

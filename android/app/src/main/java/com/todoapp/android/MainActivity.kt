@@ -39,7 +39,11 @@ class MainActivity : ComponentActivity() {
         handleIntent(intent)
 
         setContent {
-            TodoTheme {
+            val prefs = applicationContext.getSharedPreferences("todo_prefs", MODE_PRIVATE)
+            val themeModeState = androidx.compose.runtime.remember {
+                mutableStateOf(prefs.getString("theme_mode", "system") ?: "system")
+            }
+            TodoTheme(themeMode = themeModeState.value) {
                 val vm: TodoViewModel = viewModel()
                 androidx.compose.runtime.DisposableEffect(Unit) {
                     val obs = androidx.lifecycle.LifecycleEventObserver { _, event ->
@@ -50,7 +54,15 @@ class MainActivity : ComponentActivity() {
                     lifecycle.addObserver(obs)
                     onDispose { lifecycle.removeObserver(obs) }
                 }
-                TodoAppScreen(vm = vm, quickAddSignal = openQuickAddSignal.value)
+                TodoAppScreen(
+                    vm = vm,
+                    quickAddSignal = openQuickAddSignal.value,
+                    themeMode = themeModeState.value,
+                    onThemeChange = { mode ->
+                        themeModeState.value = mode
+                        prefs.edit().putString("theme_mode", mode).apply()
+                    },
+                )
             }
         }
     }

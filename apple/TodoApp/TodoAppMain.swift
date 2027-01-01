@@ -4,12 +4,21 @@ import SwiftUI
 struct TodoAppleApp: App {
     @StateObject private var store = TodoStore()
     @State private var menuQuickText: String = ""
+    @AppStorage("appTheme") private var appTheme: String = "system"
+
+    private var colorScheme: ColorScheme? {
+        switch appTheme {
+        case "light": return .light
+        case "dark": return .dark
+        default: return nil
+        }
+    }
 
     var body: some Scene {
         WindowGroup {
             ContentView(store: store)
                 .tint(TodoPalette.accent)
-                .preferredColorScheme(.dark)
+                .preferredColorScheme(colorScheme)
         }
         #if os(macOS)
         .defaultSize(width: 980, height: 680)
