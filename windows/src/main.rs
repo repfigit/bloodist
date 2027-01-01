@@ -1411,6 +1411,18 @@ impl eframe::App for TodoWindowsApp {
         let mut toggle_subtask: Option<TaskItem> = None;
         let mut add_comment: Option<(i64, String)> = None;
 
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            if self.editor.is_some() {
+                self.editor = None;
+            } else if self.show_manage_projects {
+                self.show_manage_projects = false;
+            } else if self.show_manage_labels {
+                self.show_manage_labels = false;
+            } else if self.show_settings {
+                self.show_settings = false;
+            }
+        }
+
         if let Some(ed) = self.editor.as_mut() {
             let is_new = ed.task_id.is_none();
             let mut open = true;

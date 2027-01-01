@@ -980,6 +980,16 @@ class TodoWindow(Adw.ApplicationWindow):
 
     # ---- Dialogs ----
 
+    def _bind_escape_close(self, win: Adw.Window) -> None:
+        ctrl = Gtk.EventControllerKey()
+        def _on_key(_c, keyval, _keycode, _state):
+            if keyval == Gdk.KEY_Escape:
+                win.close()
+                return True
+            return False
+        ctrl.connect("key-pressed", _on_key)
+        win.add_controller(ctrl)
+
     def _open_task_detail(self, task: dict | None):
         is_new = task is None
         kind, nav_val = self.active_nav
@@ -988,6 +998,7 @@ class TodoWindow(Adw.ApplicationWindow):
         default_labels = ([str(nav_val)] if (is_new and kind == "label") else (list(task.get("labels") or []) if task else []))
 
         win = Adw.Window(transient_for=self, modal=True, title="New Task" if is_new else "Edit Task")
+        self._bind_escape_close(win)
         win.set_default_size(520, 580)
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
         hdr = Adw.HeaderBar()
@@ -1176,6 +1187,7 @@ class TodoWindow(Adw.ApplicationWindow):
 
     def _open_new_project_dialog(self, parent_win=None, on_created=None):
         win = Adw.Window(transient_for=parent_win or self, modal=True, title="New Project")
+        self._bind_escape_close(win)
         win.set_default_size(380, 190)
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
         hdr = Adw.HeaderBar()
@@ -1234,6 +1246,7 @@ class TodoWindow(Adw.ApplicationWindow):
 
     def _open_manage_projects_dialog(self):
         win = Adw.Window(transient_for=self, modal=True, title="Manage Projects")
+        self._bind_escape_close(win)
         win.set_default_size(480, 460)
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
         box.append(Adw.HeaderBar())
@@ -1348,6 +1361,7 @@ class TodoWindow(Adw.ApplicationWindow):
 
     def _open_manage_labels_dialog(self):
         win = Adw.Window(transient_for=self, modal=True, title="Manage Labels")
+        self._bind_escape_close(win)
         win.set_default_size(460, 440)
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
         box.append(Adw.HeaderBar())
@@ -1488,6 +1502,7 @@ class TodoWindow(Adw.ApplicationWindow):
 
     def _open_settings_dialog(self):
         win = Adw.Window(transient_for=self, modal=True, title=f"Settings · v{APP_VERSION}")
+        self._bind_escape_close(win)
         win.set_default_size(440, 310)
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
         hdr = Adw.HeaderBar()

@@ -1715,8 +1715,20 @@ pub fn index_html() -> str {
       await refresh();
     });
 
+    function closeAllModals() {
+      editingTaskId = null;
+      document.querySelectorAll('.modal-backdrop.open').forEach(el => el.classList.remove('open'));
+    }
+
     document.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape' && editingTaskId !== null) closeModal();
+      if (e.key === 'Escape') {
+        const openModals = document.querySelectorAll('.modal-backdrop.open');
+        if (openModals.length > 0) {
+          e.preventDefault();
+          closeAllModals();
+          return;
+        }
+      }
       const inField = ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName);
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z' && !e.shiftKey && !inField) {
         e.preventDefault();
