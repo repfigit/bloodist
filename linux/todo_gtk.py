@@ -22,7 +22,7 @@ from gi.repository import Adw, Gdk, Gio, GLib, Gtk  # noqa: E402
 
 
 APP_ID = "com.todoapp.linux"
-APP_VERSION = "0.4.1"
+APP_VERSION = "0.4.2"
 REPO_URL = "https://github.com/repfigit/bloodist"
 STAR_PROMPT_PERIOD_SECS = 14 * 24 * 60 * 60
 CONFIG_DIR = os.path.expanduser("~/.config/todo-app")
@@ -787,15 +787,15 @@ class TodoWindow(Adw.ApplicationWindow):
         self._render_all()
 
     def _should_show_star_prompt(self) -> bool:
-        if self.config.get("star_prompt_never"):
+        if self.cfg.get("star_prompt_never"):
             return False
         now = int(time.time())
-        first = int(self.config.get("star_prompt_first_seen") or 0)
+        first = int(self.cfg.get("star_prompt_first_seen") or 0)
         if first <= 0:
-            self.config["star_prompt_first_seen"] = now
-            save_config(self.config)
+            self.cfg["star_prompt_first_seen"] = now
+            save_config(self.cfg)
             return False
-        ref = int(self.config.get("star_prompt_last_shown") or first)
+        ref = int(self.cfg.get("star_prompt_last_shown") or first)
         return (now - ref) >= STAR_PROMPT_PERIOD_SECS
 
     def _on_star_action(self, action: str) -> None:
@@ -804,12 +804,12 @@ class TodoWindow(Adw.ApplicationWindow):
                 Gio.AppInfo.launch_default_for_uri(REPO_URL, None)
             except Exception:
                 pass
-            self.config["star_prompt_never"] = True
+            self.cfg["star_prompt_never"] = True
         elif action == "never":
-            self.config["star_prompt_never"] = True
+            self.cfg["star_prompt_never"] = True
         else:
-            self.config["star_prompt_last_shown"] = int(time.time())
-        save_config(self.config)
+            self.cfg["star_prompt_last_shown"] = int(time.time())
+        save_config(self.cfg)
         self.star_box.set_visible(False)
 
     def _trigger_undo(self) -> None:

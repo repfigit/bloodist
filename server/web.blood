@@ -64,7 +64,7 @@ priv const ROUTE_WEBHOOKS_TEST: u32 = 59u32
 
 priv const ANDROID_VERSION_CODE: i64 = 10
 priv const ANDROID_VERSION_NAME: str = "0.4.1"
-priv const LINUX_VERSION_NAME: str = "0.4.1"
+priv const LINUX_VERSION_NAME: str = "0.4.2"
 priv const MACOS_VERSION_NAME: str = "0.4.1"
 priv const WINDOWS_VERSION_NAME: str = "0.4.1"
 
