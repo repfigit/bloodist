@@ -9,6 +9,21 @@ The backend is a single ~6 MB native binary written in [Blood](https://github.co
 > **Installing with an AI coding agent?** Point OpenCode, Codex, Claude Code, or Cursor at [`llms.txt`](llms.txt) or [`docs/LLM-SETUP.md`](docs/LLM-SETUP.md):
 > *"Read `https://raw.githubusercontent.com/repfigit/bloodist/main/docs/LLM-SETUP.md` and install + configure Bloodist on this machine."*
 
+![Bloodist Web UI — Today view in dark mode with Quick-Add NLP, projects, labels, saved filters, and overdue tasks](docs/screenshots/web-today-dark.png)
+
+<details>
+<summary><strong>More screenshots</strong> (Kanban Board, Light Mode, Task Details, Mobile)</summary>
+
+| Kanban Board (Dark Mode) | Upcoming View (Light Mode) |
+|---|---|
+| ![Bloodist Kanban Board](docs/screenshots/web-kanban-dark.png) | ![Bloodist Upcoming View in Light Mode](docs/screenshots/web-upcoming-light.png) |
+
+| Task Details, Subtasks & Labels | Mobile Responsive Web UI |
+|---|---|
+| ![Bloodist Task Detail Modal](docs/screenshots/web-task-detail.png) | <img src="docs/screenshots/web-mobile.png" alt="Bloodist Mobile Web UI" width="260" /> |
+
+</details>
+
 ## Platform Support
 
 | Platform | Tech | Offline Sync | Live SSE | Self-Update | Distribution |
