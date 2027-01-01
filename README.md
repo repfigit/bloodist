@@ -72,7 +72,7 @@ The backend is a single ~6 MB native binary written in [Blood](https://github.co
 ### 1. Prerequisites
 - Linux (`x86_64` or `arm64`) or Apple Silicon macOS
 - **Clang 16+** and **lld** (on Ubuntu/Debian: `sudo apt install -y clang lld`)
-- **Blood compiler** (`v0.0.28` or newer):
+- **Blood compiler** (`v0.0.30` or newer):
   ```sh
   curl -fsSL https://blood-lang.org/install.sh | sh
   export PATH="$HOME/.blood/bin:$PATH"
